@@ -89,6 +89,7 @@ async fn try_create_pool(config: &RedisConfig) -> Result<Pool> {
             ))
         })?
         .max_size(config.max_connections)
+        .create_timeout(Some(Duration::from_secs(config.connection_timeout_secs)))
         .runtime(Runtime::Tokio1)
         .build()
         .map_err(|e| {

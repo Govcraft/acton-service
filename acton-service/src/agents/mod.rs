@@ -10,7 +10,7 @@
 //! When you call `ServiceBuilder::build()`, the framework:
 //!
 //! 1. Spawns pool agents internally to manage connections
-//! 2. Agents handle reconnection, health monitoring, graceful shutdown
+//! 2. Agents publish connection results and coordinate graceful shutdown
 //! 3. Pools are made available via `state.db()`, `state.redis()`, etc.
 //!
 //! Users don't need to know agents exist - they just work behind the scenes.
@@ -18,7 +18,16 @@
 mod background_worker;
 mod io_context;
 mod messages;
-mod pool;
+#[cfg(any(
+    feature = "database",
+    feature = "mssql",
+    feature = "turso",
+    feature = "surrealdb",
+    feature = "cache",
+    feature = "events",
+    feature = "clickhouse"
+))]
+pub(crate) mod pool;
 
 pub(crate) use io_context::IoContext;
 
@@ -42,7 +51,8 @@ pub use background_worker::{
 
 // Health status types - users may want to check aggregated health
 pub use messages::{
-    AggregatedHealthResponse, ComponentHealth, GetPoolHealth, HealthStatus, WaitForPoolReady,
+    AggregatedHealthResponse, ComponentHealth, GetPoolHealth, HealthStatus, PoolReady,
+    WaitForPoolReady,
 };
 
 // Task status response and query messages for BackgroundWorker users
@@ -55,24 +65,22 @@ pub use messages::{
 // Internal exports - pool agents and shared storage for ServiceBuilder
 // ============================================================================
 
-// Pool agents - spawned by ServiceBuilder::build()
 #[cfg(feature = "database")]
-pub(crate) use pool::{DatabasePoolAgent, SharedDbPool};
-
+pub(crate) type SharedDbPool = std::sync::Arc<tokio::sync::RwLock<Option<sqlx::PgPool>>>;
 #[cfg(feature = "mssql")]
-pub(crate) use pool::{MssqlPoolAgent, SharedMssqlPool};
-
-#[cfg(feature = "cache")]
-pub(crate) use pool::{RedisPoolAgent, SharedRedisPool};
-
-#[cfg(feature = "events")]
-pub(crate) use pool::{NatsPoolAgent, SharedNatsClient};
-
+pub(crate) type SharedMssqlPool =
+    std::sync::Arc<tokio::sync::RwLock<Option<crate::mssql::MssqlPool>>>;
 #[cfg(feature = "turso")]
-pub(crate) use pool::{SharedTursoDb, TursoDbAgent};
-
+pub(crate) type SharedTursoDb =
+    std::sync::Arc<tokio::sync::RwLock<Option<std::sync::Arc<libsql::Database>>>>;
 #[cfg(feature = "surrealdb")]
-pub(crate) use pool::{SharedSurrealDb, SurrealDbAgent};
-
+pub(crate) type SharedSurrealDb = std::sync::Arc<
+    tokio::sync::RwLock<Option<std::sync::Arc<crate::surrealdb_backend::SurrealClient>>>,
+>;
 #[cfg(feature = "clickhouse")]
-pub(crate) use pool::{ClickHousePoolAgent, SharedClickHouseClient};
+pub(crate) type SharedClickHouseClient =
+    std::sync::Arc<tokio::sync::RwLock<Option<clickhouse::Client>>>;
+#[cfg(feature = "cache")]
+pub(crate) type SharedRedisPool = std::sync::Arc<tokio::sync::RwLock<Option<deadpool_redis::Pool>>>;
+#[cfg(feature = "events")]
+pub(crate) type SharedNatsClient = std::sync::Arc<tokio::sync::RwLock<Option<async_nats::Client>>>;

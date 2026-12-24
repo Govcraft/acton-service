@@ -545,7 +545,7 @@ pub mod prelude {
     };
 
     // Health status types (for checking aggregated health)
-    pub use crate::agents::{AggregatedHealthResponse, HealthStatus};
+    pub use crate::agents::{AggregatedHealthResponse, HealthStatus, PoolReady};
 
     // Audit logging
     #[cfg(feature = "audit")]

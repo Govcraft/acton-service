@@ -988,137 +988,98 @@ where
                         // Spawn database pool agent
                         #[cfg(feature = "database")]
                         if let Some(ref db_config) = config.database {
-                            match crate::agents::DatabasePoolAgent::spawn(
-                                runtime,
-                                db_config.clone(),
-                                shared_db_pool.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => {
-                                    tracing::info!("Database pool agent spawned");
-                                    db_agent_handle = Some(handle);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to spawn database pool agent: {}", e);
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            db_agent_handle = Some(
+                                crate::agents::pool::DatabasePoolAgent::spawn(
+                                    runtime,
+                                    db_config.clone(),
+                                    shared_db_pool.clone(),
+                                )
+                                .await,
+                            );
                         }
 
                         #[cfg(feature = "mssql")]
                         if let Some(ref db_config) = config.database {
-                            match crate::agents::MssqlPoolAgent::spawn(
-                                runtime,
-                                db_config.clone(),
-                                shared_mssql_pool.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => mssql_agent_handle = Some(handle),
-                                Err(error) => {
-                                    tracing::warn!(%error, "failed to spawn SQL Server pool agent")
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            mssql_agent_handle = Some(
+                                crate::agents::pool::MssqlPoolAgent::spawn(
+                                    runtime,
+                                    db_config.clone(),
+                                    shared_mssql_pool.clone(),
+                                )
+                                .await,
+                            );
                         }
 
                         // Spawn Redis pool agent
                         #[cfg(feature = "cache")]
                         if let Some(ref redis_config) = config.redis {
-                            match crate::agents::RedisPoolAgent::spawn(
-                                runtime,
-                                redis_config.clone(),
-                                shared_redis_pool.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => {
-                                    tracing::info!("Redis pool agent spawned");
-                                    redis_agent_handle = Some(handle);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to spawn Redis pool agent: {}", e);
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            redis_agent_handle = Some(
+                                crate::agents::pool::RedisPoolAgent::spawn(
+                                    runtime,
+                                    redis_config.clone(),
+                                    shared_redis_pool.clone(),
+                                )
+                                .await,
+                            );
                         }
 
                         // Spawn NATS pool agent
                         #[cfg(feature = "events")]
                         if let Some(ref nats_config) = config.nats {
-                            match crate::agents::NatsPoolAgent::spawn(
-                                runtime,
-                                nats_config.clone(),
-                                shared_nats_client.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => {
-                                    tracing::info!("NATS pool agent spawned");
-                                    nats_agent_handle = Some(handle);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to spawn NATS pool agent: {}", e);
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            nats_agent_handle = Some(
+                                crate::agents::pool::NatsPoolAgent::spawn(
+                                    runtime,
+                                    nats_config.clone(),
+                                    shared_nats_client.clone(),
+                                )
+                                .await,
+                            );
                         }
 
                         // Spawn Turso database agent
                         #[cfg(feature = "turso")]
                         if let Some(ref turso_config) = config.turso {
-                            match crate::agents::TursoDbAgent::spawn(
-                                runtime,
-                                turso_config.clone(),
-                                shared_turso_db.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => {
-                                    tracing::info!("Turso database agent spawned");
-                                    turso_agent_handle = Some(handle);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to spawn Turso database agent: {}", e);
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            turso_agent_handle = Some(
+                                crate::agents::pool::TursoDbAgent::spawn(
+                                    runtime,
+                                    turso_config.clone(),
+                                    shared_turso_db.clone(),
+                                )
+                                .await,
+                            );
                         }
 
                         // Spawn SurrealDB agent
                         #[cfg(feature = "surrealdb")]
                         if let Some(ref surrealdb_config) = config.surrealdb {
-                            match crate::agents::SurrealDbAgent::spawn(
-                                runtime,
-                                surrealdb_config.clone(),
-                                shared_surrealdb_client.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => {
-                                    tracing::info!("SurrealDB agent spawned");
-                                    surrealdb_agent_handle = Some(handle);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to spawn SurrealDB agent: {}", e);
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            surrealdb_agent_handle = Some(
+                                crate::agents::pool::SurrealDbAgent::spawn(
+                                    runtime,
+                                    surrealdb_config.clone(),
+                                    shared_surrealdb_client.clone(),
+                                )
+                                .await,
+                            );
                         }
 
                         // Spawn ClickHouse agent
                         #[cfg(feature = "clickhouse")]
                         if let Some(ref ch_config) = config.clickhouse {
-                            match crate::agents::ClickHousePoolAgent::spawn(
-                                runtime,
-                                ch_config.clone(),
-                                shared_clickhouse_client.clone(),
-                            )
-                            .await
-                            {
-                                Ok(handle) => {
-                                    tracing::info!("ClickHouse pool agent spawned");
-                                    clickhouse_agent_handle = Some(handle);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to spawn ClickHouse pool agent: {}", e);
-                                }
-                            }
+                            use crate::agents::pool::PoolDriver;
+                            clickhouse_agent_handle = Some(
+                                crate::agents::pool::ClickHousePoolAgent::spawn(
+                                    runtime,
+                                    ch_config.clone(),
+                                    shared_clickhouse_client.clone(),
+                                )
+                                .await,
+                            );
                         }
                     });
                 });
