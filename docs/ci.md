@@ -223,7 +223,7 @@ rebuilding the already qualified packages after obtaining a short-lived token.
 python3 scripts/ci/release.py order
 python3 scripts/ci/release.py dry-run --allow-dirty  # local review only
 gh workflow run qualification.yml --ref main -f sha=COMMIT_SHA
-gh workflow run release.yml --ref main -f tag=acton-service-v0.47.0
+gh workflow run release.yml --ref main -f tag=acton-service-v0.48.0
 ```
 
 `task release-service -- minor` prepares signed public-workspace release commits
