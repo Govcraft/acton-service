@@ -1,8 +1,8 @@
 //! PostgreSQL signing key storage backend
 //!
 //! Stores signing key metadata in a `signing_keys` table. Uses PostgreSQL
-//! CHECK constraints to enforce valid status values and `SELECT ... FOR UPDATE`
-//! for safe concurrent status transitions.
+//! CHECK constraints to enforce valid status values, a partial unique index for
+//! the active key, and a conditional write for concurrent rotations.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -21,6 +21,45 @@ impl PgKeyRotationStorage {
     /// Create a new PostgreSQL key rotation storage
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    fn insert(
+        key: &SigningKeyMetadata,
+    ) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
+        sqlx::query(
+            r#"
+            INSERT INTO signing_keys (
+                kid, format, key_material, status, created_at,
+                activated_at, draining_since, retired_at, drain_expires_at,
+                service_name, key_hash
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "#,
+        )
+        .bind(&key.kid)
+        .bind(key.format.to_string())
+        .bind(&key.key_material)
+        .bind(key.status.to_string())
+        .bind(key.created_at)
+        .bind(key.activated_at)
+        .bind(key.draining_since)
+        .bind(key.retired_at)
+        .bind(key.drain_expires_at)
+        .bind(&key.service_name)
+        .bind(&key.key_hash)
+    }
+
+    async fn retire(&self, service: Option<&str>, now: DateTime<Utc>) -> Result<u64, Error> {
+        let result = sqlx::query(
+            "UPDATE signing_keys SET status = 'retired', retired_at = $1 \
+             WHERE status = 'draining' AND drain_expires_at <= $1 \
+             AND ($2::text IS NULL OR service_name = $2)",
+        )
+        .bind(now)
+        .bind(service)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::Internal(format!("Failed to retire expired draining keys: {e}")))?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -69,34 +108,79 @@ impl KeyRotationStorage for PgKeyRotationStorage {
             ))
         })?;
 
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_signing_keys_active \
+             ON signing_keys (service_name) WHERE status = 'active'",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            Error::Internal(format!("Failed to enforce one active key per service: {e}"))
+        })?;
         Ok(())
     }
 
     async fn store_key(&self, key: &SigningKeyMetadata) -> Result<(), Error> {
+        Self::insert(key)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to store signing key: {e}")))?;
+        Ok(())
+    }
+
+    async fn replace_active_key(
+        &self,
+        previous: Option<&str>,
+        next: &SigningKeyMetadata,
+        drain_expires_at: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to begin key rotation: {e}")))?;
+        if let Some(kid) = previous {
+            let changed = sqlx::query(
+                "UPDATE signing_keys \
+                 SET status = 'draining', draining_since = $1, drain_expires_at = $2 \
+                 WHERE kid = $3 AND service_name = $4 AND status = 'active'",
+            )
+            .bind(next.created_at)
+            .bind(drain_expires_at)
+            .bind(kid)
+            .bind(&next.service_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to drain key: {e}")))?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Conflict(
+                    "the active signing key changed during rotation".into(),
+                ));
+            }
+        }
+        Self::insert(next)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to store signing key: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to commit key rotation: {e}")))
+    }
+
+    async fn set_missing_drain_deadline(
+        &self,
+        kid: &str,
+        deadline: DateTime<Utc>,
+    ) -> Result<(), Error> {
         sqlx::query(
-            r#"
-            INSERT INTO signing_keys (
-                kid, format, key_material, status, created_at,
-                activated_at, draining_since, retired_at, drain_expires_at,
-                service_name, key_hash
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            "#,
+            "UPDATE signing_keys SET drain_expires_at = $1 \
+             WHERE kid = $2 AND status = 'draining' AND drain_expires_at IS NULL",
         )
-        .bind(&key.kid)
-        .bind(key.format.to_string())
-        .bind(&key.key_material)
-        .bind(key.status.to_string())
-        .bind(key.created_at)
-        .bind(key.activated_at)
-        .bind(key.draining_since)
-        .bind(key.retired_at)
-        .bind(key.drain_expires_at)
-        .bind(&key.service_name)
-        .bind(&key.key_hash)
+        .bind(deadline)
+        .bind(kid)
         .execute(&self.pool)
         .await
-        .map_err(|e| Error::Internal(format!("Failed to store signing key: {}", e)))?;
-
+        .map_err(|e| Error::Internal(format!("Failed to repair drain deadline: {e}")))?;
         Ok(())
     }
 
@@ -191,16 +275,15 @@ impl KeyRotationStorage for PgKeyRotationStorage {
     }
 
     async fn retire_expired_draining_keys(&self, now: DateTime<Utc>) -> Result<u64, Error> {
-        let result = sqlx::query(
-            "UPDATE signing_keys SET status = 'retired', retired_at = $1 \
-             WHERE status = 'draining' AND drain_expires_at <= $1",
-        )
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| Error::Internal(format!("Failed to retire expired draining keys: {}", e)))?;
+        self.retire(None, now).await
+    }
 
-        Ok(result.rows_affected())
+    async fn retire_expired_for(
+        &self,
+        service_name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, Error> {
+        self.retire(Some(service_name), now).await
     }
 }
 

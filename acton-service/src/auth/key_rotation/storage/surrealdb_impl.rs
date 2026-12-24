@@ -1,7 +1,7 @@
 //! SurrealDB signing key storage backend
 //!
 //! Stores signing key metadata in a `signing_keys` table using SurrealDB's
-//! SCHEMAFULL mode. Uses `FOR delete NONE` to prevent key deletion but
+//! SCHEMAFUL mode. Uses `FOR delete NONE` to prevent key deletion but
 //! `FOR update FULL` to allow status transitions. Optimistic concurrency
 //! via conditional WHERE clauses ensures safe concurrent rotations.
 
@@ -26,10 +26,34 @@ impl SurrealKeyRotationStorage {
     pub fn new(client: Arc<SurrealClient>) -> Self {
         Self { client }
     }
+
+    async fn retire(&self, service: Option<&str>, now: DateTime<Utc>) -> Result<u64, Error> {
+        let mut changed = self
+            .client
+            .query(
+                "UPDATE signing_keys SET status = 'retired', retired_at = $now \
+             WHERE status = 'draining' AND drain_expires_at != NONE AND drain_expires_at <= $now \
+             AND ($svc = NONE OR service_name = $svc) RETURN VALUE kid",
+            )
+            .bind(("now", timestamp(now)))
+            .bind(("svc", service.map(str::to_owned)))
+            .await
+            .and_then(|response| response.check())
+            .map_err(|e| Error::Internal(format!("Failed to retire expired draining keys: {e}")))?;
+        let rows: Vec<String> = changed
+            .take(0)
+            .map_err(|e| Error::Internal(format!("Failed to decode retired keys: {e}")))?;
+        Ok(rows.len() as u64)
+    }
 }
 
-/// Serializable record for SurrealDB inserts
-#[derive(Serialize, SurrealValue)]
+// Store sortable, fixed-width UTC timestamps in the existing string fields.
+fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false)
+}
+
+/// The same typed record is used for inserts and query results.
+#[derive(Serialize, Deserialize, SurrealValue)]
 struct SigningKeyRecord {
     kid: String,
     format: String,
@@ -44,29 +68,28 @@ struct SigningKeyRecord {
     key_hash: String,
 }
 
-/// Deserializable record from SurrealDB queries
-#[derive(Deserialize, SurrealValue)]
-struct SigningKeyRow {
-    // SurrealDB may return `id` as a Thing or string; we ignore it and use `kid`
-    #[allow(dead_code)]
-    id: serde_json::Value,
-    kid: String,
-    format: String,
-    key_material: String,
-    status: String,
-    created_at: String,
-    activated_at: Option<String>,
-    draining_since: Option<String>,
-    retired_at: Option<String>,
-    drain_expires_at: Option<String>,
-    service_name: String,
-    key_hash: String,
+impl From<&SigningKeyMetadata> for SigningKeyRecord {
+    fn from(key: &SigningKeyMetadata) -> Self {
+        Self {
+            kid: key.kid.clone(),
+            format: key.format.to_string(),
+            key_material: key.key_material.clone(),
+            status: key.status.to_string(),
+            created_at: timestamp(key.created_at),
+            activated_at: key.activated_at.map(timestamp),
+            draining_since: key.draining_since.map(timestamp),
+            retired_at: key.retired_at.map(timestamp),
+            drain_expires_at: key.drain_expires_at.map(timestamp),
+            service_name: key.service_name.clone(),
+            key_hash: key.key_hash.clone(),
+        }
+    }
 }
 
-impl TryFrom<SigningKeyRow> for SigningKeyMetadata {
+impl TryFrom<SigningKeyRecord> for SigningKeyMetadata {
     type Error = Error;
 
-    fn try_from(row: SigningKeyRow) -> Result<Self, Self::Error> {
+    fn try_from(row: SigningKeyRecord) -> Result<Self, Self::Error> {
         let format: KeyFormat = row
             .format
             .parse()
@@ -123,12 +146,16 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
         self.client
             .query(
                 r#"
-                DEFINE TABLE IF NOT EXISTS signing_keys SCHEMAFULL
+                DEFINE TABLE IF NOT EXISTS signing_keys SCHEMAFUL
                     PERMISSIONS
                         FOR select FULL
                         FOR create FULL
                         FOR update FULL
                         FOR delete NONE;
+
+                DEFINE TABLE IF NOT EXISTS signing_key_heads SCHEMAFUL
+                    PERMISSIONS FOR select FULL FOR create FULL FOR update FULL FOR delete NONE;
+                DEFINE FIELD IF NOT EXISTS kid ON signing_key_heads TYPE string;
 
                 DEFINE FIELD IF NOT EXISTS kid ON signing_keys TYPE string;
                 DEFINE FIELD IF NOT EXISTS format ON signing_keys TYPE string;
@@ -149,6 +176,7 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
                 "#,
             )
             .await
+            .and_then(|response| response.check())
             .map_err(|e| {
                 Error::Internal(format!(
                     "Failed to initialize signing_keys schema: {}",
@@ -160,30 +188,72 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
     }
 
     async fn store_key(&self, key: &SigningKeyMetadata) -> Result<(), Error> {
-        let record = SigningKeyRecord {
-            kid: key.kid.clone(),
-            format: key.format.to_string(),
-            key_material: key.key_material.clone(),
-            status: key.status.to_string(),
-            created_at: key.created_at.to_rfc3339(),
-            activated_at: key.activated_at.map(|t| t.to_rfc3339()),
-            draining_since: key.draining_since.map(|t| t.to_rfc3339()),
-            retired_at: key.retired_at.map(|t| t.to_rfc3339()),
-            drain_expires_at: key.drain_expires_at.map(|t| t.to_rfc3339()),
-            service_name: key.service_name.clone(),
-            key_hash: key.key_hash.clone(),
-        };
-
+        let record = SigningKeyRecord::from(key);
         // Use owned String for the record ID to satisfy .bind() requirements
         let record_kid = key.kid.clone();
 
         self.client
-            .query("CREATE type::thing('signing_keys', $kid) CONTENT $data")
+            .query("CREATE type::record('signing_keys', $kid) CONTENT $data RETURN NONE")
             .bind(("kid", record_kid))
             .bind(("data", record))
             .await
+            .and_then(|response| response.check())
             .map_err(|e| Error::Internal(format!("Failed to store signing key: {}", e)))?;
 
+        Ok(())
+    }
+
+    async fn replace_active_key(
+        &self,
+        previous: Option<&str>,
+        next: &SigningKeyMetadata,
+        drain_expires_at: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        // Concurrent bootstraps would otherwise write unrelated record IDs.
+        // The shared head makes both transactions contend for the same row.
+        let expected: Vec<_> = previous.into_iter().map(str::to_owned).collect();
+        self.client
+            .query(
+                r#"
+                BEGIN TRANSACTION;
+                LET $active = (SELECT VALUE kid FROM signing_keys
+                    WHERE service_name = $svc AND status = 'active');
+                IF $active != $expected { THROW 'The active signing key changed during rotation'; };
+                UPSERT type::record('signing_key_heads', $svc) SET kid = $new_kid RETURN NONE;
+                UPDATE signing_keys
+                    SET status = 'draining', draining_since = $since, drain_expires_at = $expires
+                    WHERE service_name = $svc AND status = 'active' RETURN NONE;
+                CREATE type::record('signing_keys', $new_kid) CONTENT $data RETURN NONE;
+                COMMIT TRANSACTION;
+                "#,
+            )
+            .bind(("svc", next.service_name.clone()))
+            .bind(("expected", expected))
+            .bind(("new_kid", next.kid.clone()))
+            .bind(("since", timestamp(next.created_at)))
+            .bind(("expires", timestamp(drain_expires_at)))
+            .bind(("data", SigningKeyRecord::from(next)))
+            .await
+            .and_then(|response| response.check())
+            .map_err(|e| Error::Internal(format!("Failed to rotate signing key: {e}")))?;
+        Ok(())
+    }
+
+    async fn set_missing_drain_deadline(
+        &self,
+        kid: &str,
+        deadline: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        self.client
+            .query(
+                "UPDATE signing_keys SET drain_expires_at = $deadline \
+             WHERE kid = $kid AND status = 'draining' AND drain_expires_at = NONE",
+            )
+            .bind(("kid", kid.to_owned()))
+            .bind(("deadline", timestamp(deadline)))
+            .await
+            .and_then(|response| response.check())
+            .map_err(|e| Error::Internal(format!("Failed to repair drain deadline: {e}")))?;
         Ok(())
     }
 
@@ -202,9 +272,10 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
             )
             .bind(("svc", svc))
             .await
+            .and_then(|response| response.check())
             .map_err(|e| Error::Internal(format!("Failed to get active signing key: {}", e)))?;
 
-        let rows: Vec<SigningKeyRow> = result
+        let rows: Vec<SigningKeyRecord> = result
             .take(0)
             .map_err(|e| Error::Internal(format!("Failed to deserialize signing key: {}", e)))?;
 
@@ -219,9 +290,10 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
             .query("SELECT * FROM signing_keys WHERE kid = $kid")
             .bind(("kid", kid_owned))
             .await
+            .and_then(|response| response.check())
             .map_err(|e| Error::Internal(format!("Failed to get signing key by kid: {}", e)))?;
 
-        let rows: Vec<SigningKeyRow> = result
+        let rows: Vec<SigningKeyRecord> = result
             .take(0)
             .map_err(|e| Error::Internal(format!("Failed to deserialize signing key: {}", e)))?;
 
@@ -243,9 +315,10 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
             )
             .bind(("svc", svc))
             .await
+            .and_then(|response| response.check())
             .map_err(|e| Error::Internal(format!("Failed to get verification keys: {}", e)))?;
 
-        let rows: Vec<SigningKeyRow> = result.take(0).map_err(|e| {
+        let rows: Vec<SigningKeyRecord> = result.take(0).map_err(|e| {
             Error::Internal(format!("Failed to deserialize verification keys: {}", e))
         })?;
 
@@ -256,25 +329,25 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
         &self,
         kid: &str,
         new_status: KeyStatus,
-        timestamp: DateTime<Utc>,
+        at: DateTime<Utc>,
     ) -> Result<(), Error> {
         let kid_owned = kid.to_string();
-        let ts = timestamp.to_rfc3339();
+        let ts = timestamp(at);
 
         // Use optimistic concurrency: WHERE includes old status check.
         // If 0 rows returned, someone else already transitioned this key.
         let query_str = match new_status {
             KeyStatus::Active => {
                 "UPDATE signing_keys SET status = 'active', activated_at = $ts \
-                 WHERE kid = $kid RETURN AFTER"
+                 WHERE kid = $kid RETURN VALUE kid"
             }
             KeyStatus::Draining => {
                 "UPDATE signing_keys SET status = 'draining', draining_since = $ts \
-                 WHERE kid = $kid AND status = 'active' RETURN AFTER"
+                 WHERE kid = $kid AND status = 'active' RETURN VALUE kid"
             }
             KeyStatus::Retired => {
                 "UPDATE signing_keys SET status = 'retired', retired_at = $ts \
-                 WHERE kid = $kid AND status = 'draining' RETURN AFTER"
+                 WHERE kid = $kid AND status = 'draining' RETURN VALUE kid"
             }
         };
 
@@ -284,9 +357,12 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
             .bind(("kid", kid_owned))
             .bind(("ts", ts))
             .await
+            .and_then(|response| response.check())
             .map_err(|e| Error::Internal(format!("Failed to update signing key status: {}", e)))?;
 
-        let rows: Vec<SigningKeyRow> = result.take(0).unwrap_or_default();
+        let rows: Vec<String> = result
+            .take(0)
+            .map_err(|e| Error::Internal(format!("Failed to decode changed key: {e}")))?;
 
         if rows.is_empty() {
             return Err(Error::Conflict(format!(
@@ -299,41 +375,14 @@ impl KeyRotationStorage for SurrealKeyRotationStorage {
     }
 
     async fn retire_expired_draining_keys(&self, now: DateTime<Utc>) -> Result<u64, Error> {
-        let now_str = now.to_rfc3339();
+        self.retire(None, now).await
+    }
 
-        // Count how many will be affected first
-        let mut count_result = self
-            .client
-            .query(
-                "SELECT count() AS total FROM signing_keys \
-                 WHERE status = 'draining' AND drain_expires_at <= $now GROUP ALL",
-            )
-            .bind(("now", now_str.clone()))
-            .await
-            .map_err(|e| {
-                Error::Internal(format!("Failed to count expired draining keys: {}", e))
-            })?;
-
-        #[derive(Deserialize, SurrealValue)]
-        struct CountRow {
-            total: i64,
-        }
-
-        let count_rows: Vec<CountRow> = count_result.take(0).unwrap_or_default();
-        let total = count_rows.first().map(|r| r.total).unwrap_or(0);
-
-        // Perform the update
-        self.client
-            .query(
-                "UPDATE signing_keys SET status = 'retired', retired_at = $now \
-                 WHERE status = 'draining' AND drain_expires_at <= $now",
-            )
-            .bind(("now", now_str))
-            .await
-            .map_err(|e| {
-                Error::Internal(format!("Failed to retire expired draining keys: {}", e))
-            })?;
-
-        Ok(total as u64)
+    async fn retire_expired_for(
+        &self,
+        service_name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, Error> {
+        self.retire(Some(service_name), now).await
     }
 }
