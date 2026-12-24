@@ -15,7 +15,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! acton-service = { version = "0.9", features = ["htmx", "session-memory"] }
+//! acton-service = { version = "0.48", features = ["htmx", "session-memory"] }
 //! ```
 //!
 //! ```rust,ignore

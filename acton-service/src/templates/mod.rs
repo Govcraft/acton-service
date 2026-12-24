@@ -14,7 +14,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! acton-service = { version = "0.9", features = ["askama", "session-memory"] }
+//! acton-service = { version = "0.48", features = ["askama", "session-memory"] }
 //! ```
 //!
 //! Create templates in `templates/` directory:

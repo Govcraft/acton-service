@@ -21,7 +21,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! acton-service = { version = "0.9", features = ["session-memory"] }
+//! acton-service = { version = "0.48", features = ["session-memory"] }
 //! ```
 //!
 //! ```toml
