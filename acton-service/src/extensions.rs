@@ -174,14 +174,6 @@ impl<A: ActorExtension> ActorExtensionSpawner for ActorExtensionEntry<A> {
                 })
                 .await?;
 
-            let handle = child.current().ok_or_else(|| {
-                crate::error::Error::Internal(format!(
-                    "actor extension {} stopped during initialization",
-                    std::any::type_name::<A>()
-                ))
-            })?;
-            handle.ask(ExtensionReady).await?;
-
             tracing::info!(
                 actor_type = std::any::type_name::<A>(),
                 restart_policy = ?A::restart_policy(),
@@ -229,8 +221,19 @@ pub struct ActorExtensions {
 }
 
 impl ActorExtensions {
-    pub(crate) fn insert(&mut self, id: TypeId, child: SupervisedChild) {
+    pub(crate) async fn register(
+        &mut self,
+        id: TypeId,
+        child: SupervisedChild,
+    ) -> anyhow::Result<()> {
+        // Keep the child in the shutdown set even if its startup hook fails
+        // or the readiness request times out.
+        let handle = child.current();
         Arc::make_mut(self.inner.get_or_insert_with(Default::default)).insert(id, child);
+        let handle =
+            handle.ok_or_else(|| anyhow::anyhow!("extension stopped during initialization"))?;
+        handle.ask(ExtensionReady).await?;
+        Ok(())
     }
 
     pub(crate) async fn retire(&self, supervisor: &SupervisorHandle) -> crate::error::Result<()> {
@@ -475,7 +478,7 @@ mod tests {
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<TemporaryActor>(PhantomData);
-        let (_tid, child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
+        let (id, mut child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
 
         // Registration under a blueprint is what makes the policy reachable at
         // all; the legacy `supervise` path registered no spawner, so the
@@ -491,6 +494,21 @@ mod tests {
             "a freshly supervised child should resolve to a live incarnation"
         );
 
+        // A temporary child can terminate between supervision and readiness.
+        // Even then the service needs its slot to roll back the failed build.
+        child.current().unwrap().stop().await.unwrap();
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            child.wait_for(|status| status.state().is_terminal()),
+        )
+        .await
+        .expect("a temporary extension must stay down")
+        .unwrap();
+        assert_eq!(stopped.state(), SupervisionState::Down);
+        let mut extensions = ActorExtensions::default();
+        assert!(extensions.register(id, child.clone()).await.is_err());
+        extensions.retire(&supervisor_handle).await.unwrap();
+        assert_eq!(child.status().state(), SupervisionState::Retired);
         runtime.shutdown_all().await.unwrap();
     }
 
@@ -902,8 +920,12 @@ mod tests {
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<ListenerActor>(PhantomData);
-        let (_tid, child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
-        let handle = child.current().expect("listener should be running");
+        let (id, child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
+        let mut extensions = ActorExtensions::default();
+        extensions.register(id, child).await.unwrap();
+        let handle = extensions
+            .get::<ListenerActor>()
+            .expect("listener should be running");
 
         // No extra handshake here. The first broadcast must reach the
         // subscription registered during the startup hook.
@@ -929,6 +951,7 @@ mod tests {
             "listener actor should have received 2 broker broadcasts, got {count}"
         );
 
+        extensions.retire(&supervisor_handle).await.unwrap();
         runtime.shutdown_all().await.unwrap();
     }
 

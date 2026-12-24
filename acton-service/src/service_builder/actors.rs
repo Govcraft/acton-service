@@ -94,16 +94,16 @@ where
                     .extensions
                     .insert((supervisor, ActorExtensions::default()));
                 for (index, entry) in extensions.iter().enumerate() {
-                    let (id, child) = entry
-                        .spawn(supervisor, &system.runtime, index)
-                        .await
-                        .map_err(|e| {
-                            Error::Internal(format!(
-                                "actor extension {} failed: {e}",
-                                entry.identity().1
-                            ))
-                        })?;
-                    children.insert(id, child);
+                    let start = async {
+                        let (id, child) = entry.spawn(supervisor, &system.runtime, index).await?;
+                        children.register(id, child).await
+                    };
+                    start.await.map_err(|e| {
+                        Error::Internal(format!(
+                            "actor extension {} failed: {e}",
+                            entry.identity().1
+                        ))
+                    })?;
                 }
                 state.set_actor_extensions(children.clone());
             }
