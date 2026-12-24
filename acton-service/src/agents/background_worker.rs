@@ -359,7 +359,10 @@ impl BackgroundWorker {
 
                 // Closing refuses new registrations so `wait` can terminate.
                 tracker.close();
-                if tokio::time::timeout(timeout, tracker.wait()).await.is_err() {
+                if acton_reactive::runtime::time::timeout(timeout, tracker.wait())
+                    .await
+                    .is_err()
+                {
                     tracing::warn!(
                         remaining = tracker.len(),
                         "Background tasks did not stop within the shutdown timeout"

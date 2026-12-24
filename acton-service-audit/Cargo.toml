@@ -12,7 +12,7 @@ accounts = []
 login-lockout = []
 
 [dependencies]
-acton-service-core = { version = "0.47.0", path = "../acton-service-core" }
+acton-service-core = { version = "0.48.0", path = "../acton-service-core" }
 async-trait.workspace = true
 blake3.workspace = true
 chrono.workspace = true

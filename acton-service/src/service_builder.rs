@@ -1384,8 +1384,10 @@ where
                         let runtime = self.init_agent_runtime();
 
                         // Spawn the extensions supervisor
-                        let supervisor =
-                            runtime.new_actor::<crate::extensions::ExtensionsSupervisorState>();
+                        let supervisor = runtime
+                            .new_supervisor::<crate::extensions::ExtensionsSupervisorState>(
+                                acton_reactive::prelude::SupervisionStrategy::OneForOne,
+                            );
                         let supervisor_handle = supervisor.start().await;
                         tracing::info!("Extensions supervisor spawned");
 

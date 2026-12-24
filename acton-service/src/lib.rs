@@ -662,6 +662,8 @@ pub mod prelude {
 
     // Re-export acton-reactive prelude for actor system
     pub use acton_reactive::prelude::*;
+    // Stable names even when gRPC and WebSocket re-exports are enabled.
+    pub use acton_reactive::prelude::{Broadcaster as ActorBroadcaster, Request as ActorRequest};
 
     // Pagination support (core types from paginator-rs)
     #[cfg(feature = "pagination")]

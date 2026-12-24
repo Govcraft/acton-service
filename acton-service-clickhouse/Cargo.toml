@@ -8,8 +8,8 @@ description = "Independent clickhouse contracts and implementation for acton-ser
 repository = "https://github.com/Govcraft/acton-service"
 
 [dependencies]
-acton-service-audit = { version = "0.47.0", path = "../acton-service-audit" }
-acton-service-core = { version = "0.47.0", path = "../acton-service-core" }
+acton-service-audit = { version = "0.48.0", path = "../acton-service-audit" }
+acton-service-core = { version = "0.48.0", path = "../acton-service-core" }
 async-trait.workspace = true
 chrono.workspace = true
 clickhouse = { version = "0.14.3", features = ["uuid"] }
