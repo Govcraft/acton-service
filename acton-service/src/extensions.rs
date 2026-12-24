@@ -125,6 +125,8 @@ impl Request for ExtensionReady {
 /// This trait allows `ServiceBuilder` to store registrations for different
 /// concrete `ActorExtension` types in a single `Vec`.
 pub(crate) trait ActorExtensionSpawner: Send {
+    fn identity(&self) -> (TypeId, &'static str);
+
     /// Spawn this actor extension under the given supervisor.
     ///
     /// Returns the `TypeId` of the concrete extension type and the
@@ -143,6 +145,10 @@ pub(crate) trait ActorExtensionSpawner: Send {
 pub(crate) struct ActorExtensionEntry<A: ActorExtension>(pub(crate) PhantomData<A>);
 
 impl<A: ActorExtension> ActorExtensionSpawner for ActorExtensionEntry<A> {
+    fn identity(&self) -> (TypeId, &'static str) {
+        (TypeId::of::<A>(), std::any::type_name::<A>())
+    }
+
     fn spawn<'a>(
         &'a self,
         supervisor: &'a SupervisorHandle,

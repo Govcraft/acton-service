@@ -40,6 +40,7 @@
 //! ```
 
 use crate::config::Config;
+mod actors;
 use crate::middleware::{request_id_layer, request_id_propagation_layer, sensitive_headers_layer};
 use crate::state::AppState;
 use axum::Router;
@@ -115,7 +116,6 @@ where
 /// - state: Uses `AppState::default()`
 /// - grpc_services: None (gRPC server disabled by default)
 /// - cedar: None (auto-configures from config.cedar if enabled)
-/// - agent_runtime: None (agent-based reactive components disabled by default)
 ///
 /// Health and readiness endpoints are ALWAYS included (automatically added by ServiceBuilder).
 pub struct ServiceBuilder<T = ()>
@@ -135,7 +135,6 @@ where
     cedar_path_normalizer: Option<fn(&str) -> String>,
     #[cfg(feature = "graphql")]
     graphql: Option<crate::graphql::VersionedGraphQL>,
-    agent_runtime: Option<acton_reactive::prelude::ActorRuntime>,
     actor_extensions: Vec<Box<dyn crate::extensions::ActorExtensionSpawner>>,
     /// Caller-supplied HTTP TLS credentials. When set, `build()` uses them
     /// verbatim and never reads `[tls]` cert/key files.
@@ -220,7 +219,6 @@ where
             cedar_path_normalizer: None,
             #[cfg(feature = "graphql")]
             graphql: None,
-            agent_runtime: None,
             actor_extensions: Vec::new(),
             #[cfg(feature = "tls")]
             tls_config_override: None,
@@ -546,7 +544,8 @@ where
         self
     }
 
-    /// Set the application state (optional, defaults to AppState::default())
+    /// Reuse supplied clients and install the configured actors on this state.
+    /// The state supplies configuration unless `with_config` overrides it.
     pub fn with_state(mut self, state: AppState<T>) -> Self {
         self.state = Some(state);
         self
@@ -748,29 +747,13 @@ where
         self
     }
 
-    /// Initialize the agent runtime (internal use only)
-    ///
-    /// Returns a mutable reference to the `ActorRuntime` for spawning agents.
-    /// Called automatically by `build()` when connection pools are configured.
-    fn init_agent_runtime(&mut self) -> &mut acton_reactive::prelude::ActorRuntime {
-        // Note: agent_runtime should already be initialized in the async block
-        // before this is called
-        self.agent_runtime
-            .as_mut()
-            .expect("Agent runtime not initialized")
-    }
-
-    /// Get the agent broker handle (internal use only)
-    fn broker(&self) -> Option<acton_reactive::prelude::ActorHandle> {
-        self.agent_runtime.as_ref().map(|r| r.broker())
-    }
-
     /// Build the service
     ///
     /// Automatically handles:
     /// - **Config loading**: Calls `Config::load()` if not provided; load errors refuse startup
     /// - **Tracing initialization**: Initializes tracing with the loaded config
-    /// - **Pool agent spawning**: Spawns internal agents for database/redis/nats when configured
+    /// - **Actors**: Starts configured pools and services under a multi-threaded
+    ///   Tokio host. Use `try_build()` to check readiness before serving.
     /// - **Health endpoints**: Always includes `/health` and `/ready` endpoints
     ///
     /// Uses defaults for any fields not set:
@@ -808,14 +791,18 @@ where
         let mut startup_error: Option<crate::error::Error> = None;
 
         // Load config if not provided
-        let config = self.config.take().unwrap_or_else(|| {
-            Config::<T>::load().unwrap_or_else(|e| {
-                // Defaults already come from Figment when no file is present.
-                // Extraction failure must not erase configured authentication.
-                record_startup_error(&mut startup_error, e);
-                Config::<T>::default()
-            })
-        });
+        let config = self
+            .config
+            .take()
+            .or_else(|| self.state.as_ref().map(|state| state.config().clone()))
+            .unwrap_or_else(|| {
+                Config::<T>::load().unwrap_or_else(|e| {
+                    // Defaults already come from Figment when no file is present.
+                    // Extraction failure must not erase configured authentication.
+                    record_startup_error(&mut startup_error, e);
+                    Config::<T>::default()
+                })
+            });
 
         // Initialize tracing with the loaded config
         if let Err(e) = crate::observability::init_tracing(&config) {
@@ -829,666 +816,22 @@ where
             eprintln!("Warning: Failed to initialize metrics: {}", e);
         }
 
-        // Determine if we need to spawn pool agents
-        #[cfg(feature = "database")]
-        let needs_db_agent = config.database.is_some();
-        #[cfg(feature = "mssql")]
-        let needs_mssql_agent = config.database.is_some();
-
-        #[cfg(feature = "cache")]
-        let needs_redis_agent = config.redis.is_some();
-
-        #[cfg(feature = "events")]
-        let needs_nats_agent = config.nats.is_some();
-
-        #[cfg(feature = "turso")]
-        let needs_turso_agent = config.turso.is_some();
-
-        #[cfg(feature = "surrealdb")]
-        let needs_surrealdb_agent = config.surrealdb.is_some();
-
-        #[cfg(feature = "clickhouse")]
-        let needs_clickhouse_agent = config.clickhouse.is_some();
-
-        #[cfg(any(
-            feature = "database",
-            feature = "cache",
-            feature = "events",
-            feature = "turso",
-            feature = "surrealdb",
-            feature = "clickhouse",
-            feature = "mssql"
-        ))]
-        let needs_agents = {
-            #[cfg(feature = "database")]
-            let db = needs_db_agent;
-            #[cfg(not(feature = "database"))]
-            let db = false;
-            #[cfg(feature = "mssql")]
-            let mssql = needs_mssql_agent;
-            #[cfg(not(feature = "mssql"))]
-            let mssql = false;
-
-            #[cfg(feature = "cache")]
-            let redis = needs_redis_agent;
-            #[cfg(not(feature = "cache"))]
-            let redis = false;
-
-            #[cfg(feature = "events")]
-            let nats = needs_nats_agent;
-            #[cfg(not(feature = "events"))]
-            let nats = false;
-
-            #[cfg(feature = "turso")]
-            let turso = needs_turso_agent;
-            #[cfg(not(feature = "turso"))]
-            let turso = false;
-
-            #[cfg(feature = "surrealdb")]
-            let surrealdb = needs_surrealdb_agent;
-            #[cfg(not(feature = "surrealdb"))]
-            let surrealdb = false;
-
-            #[cfg(feature = "clickhouse")]
-            let clickhouse = needs_clickhouse_agent;
-            #[cfg(not(feature = "clickhouse"))]
-            let clickhouse = false;
-
-            db || mssql || redis || nats || turso || surrealdb || clickhouse
-        };
-
-        // Initialize agent runtime and spawn pool agents if needed
-        #[cfg(feature = "database")]
-        let shared_db_pool: Option<crate::agents::SharedDbPool> = if needs_db_agent {
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-        } else {
-            None
-        };
-        #[cfg(feature = "mssql")]
-        let shared_mssql_pool: Option<crate::agents::SharedMssqlPool> = if needs_mssql_agent {
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-        } else {
-            None
-        };
-
-        #[cfg(feature = "cache")]
-        let shared_redis_pool: Option<crate::agents::SharedRedisPool> = if needs_redis_agent {
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-        } else {
-            None
-        };
-
-        #[cfg(feature = "events")]
-        let shared_nats_client: Option<crate::agents::SharedNatsClient> = if needs_nats_agent {
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-        } else {
-            None
-        };
-
-        #[cfg(feature = "turso")]
-        let shared_turso_db: Option<crate::agents::SharedTursoDb> = if needs_turso_agent {
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-        } else {
-            None
-        };
-
-        #[cfg(feature = "surrealdb")]
-        let shared_surrealdb_client: Option<crate::agents::SharedSurrealDb> =
-            if needs_surrealdb_agent {
-                Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-            } else {
-                None
-            };
-
-        #[cfg(feature = "clickhouse")]
-        let shared_clickhouse_client: Option<crate::agents::SharedClickHouseClient> =
-            if needs_clickhouse_agent {
-                Some(std::sync::Arc::new(tokio::sync::RwLock::new(None)))
-            } else {
-                None
-            };
-
-        // Agent handles for AppState
-        #[cfg(feature = "database")]
-        let mut db_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-        #[cfg(feature = "mssql")]
-        let mut mssql_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-        #[cfg(feature = "cache")]
-        let mut redis_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-        #[cfg(feature = "events")]
-        let mut nats_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-        #[cfg(feature = "turso")]
-        let mut turso_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-        #[cfg(feature = "surrealdb")]
-        let mut surrealdb_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-        #[cfg(feature = "clickhouse")]
-        let mut clickhouse_agent_handle: Option<acton_reactive::prelude::ActorHandle> = None;
-
-        #[cfg(any(
-            feature = "database",
-            feature = "cache",
-            feature = "events",
-            feature = "turso",
-            feature = "surrealdb",
-            feature = "clickhouse",
-            feature = "mssql"
-        ))]
-        let mut broker_handle = if needs_agents {
-            // Use block_in_place to run async code in sync context
-            // Initialize agent runtime inside the async block using launch_async()
-            if runtime_supports_block_in_place() == Some(true) {
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        // Initialize the agent runtime using launch_async() for async context
-                        tracing::debug!("Initializing acton-reactive agent runtime");
-                        self.agent_runtime =
-                            Some(acton_reactive::prelude::ActonApp::launch_async().await);
-                        let runtime = self.init_agent_runtime();
-
-                        // Spawn database pool agent
-                        #[cfg(feature = "database")]
-                        if let Some(ref db_config) = config.database {
-                            use crate::agents::pool::PoolDriver;
-                            db_agent_handle = Some(
-                                crate::agents::pool::DatabasePoolAgent::spawn(
-                                    runtime,
-                                    db_config.clone(),
-                                    shared_db_pool.clone(),
-                                )
-                                .await,
-                            );
-                        }
-
-                        #[cfg(feature = "mssql")]
-                        if let Some(ref db_config) = config.database {
-                            use crate::agents::pool::PoolDriver;
-                            mssql_agent_handle = Some(
-                                crate::agents::pool::MssqlPoolAgent::spawn(
-                                    runtime,
-                                    db_config.clone(),
-                                    shared_mssql_pool.clone(),
-                                )
-                                .await,
-                            );
-                        }
-
-                        // Spawn Redis pool agent
-                        #[cfg(feature = "cache")]
-                        if let Some(ref redis_config) = config.redis {
-                            use crate::agents::pool::PoolDriver;
-                            redis_agent_handle = Some(
-                                crate::agents::pool::RedisPoolAgent::spawn(
-                                    runtime,
-                                    redis_config.clone(),
-                                    shared_redis_pool.clone(),
-                                )
-                                .await,
-                            );
-                        }
-
-                        // Spawn NATS pool agent
-                        #[cfg(feature = "events")]
-                        if let Some(ref nats_config) = config.nats {
-                            use crate::agents::pool::PoolDriver;
-                            nats_agent_handle = Some(
-                                crate::agents::pool::NatsPoolAgent::spawn(
-                                    runtime,
-                                    nats_config.clone(),
-                                    shared_nats_client.clone(),
-                                )
-                                .await,
-                            );
-                        }
-
-                        // Spawn Turso database agent
-                        #[cfg(feature = "turso")]
-                        if let Some(ref turso_config) = config.turso {
-                            use crate::agents::pool::PoolDriver;
-                            turso_agent_handle = Some(
-                                crate::agents::pool::TursoDbAgent::spawn(
-                                    runtime,
-                                    turso_config.clone(),
-                                    shared_turso_db.clone(),
-                                )
-                                .await,
-                            );
-                        }
-
-                        // Spawn SurrealDB agent
-                        #[cfg(feature = "surrealdb")]
-                        if let Some(ref surrealdb_config) = config.surrealdb {
-                            use crate::agents::pool::PoolDriver;
-                            surrealdb_agent_handle = Some(
-                                crate::agents::pool::SurrealDbAgent::spawn(
-                                    runtime,
-                                    surrealdb_config.clone(),
-                                    shared_surrealdb_client.clone(),
-                                )
-                                .await,
-                            );
-                        }
-
-                        // Spawn ClickHouse agent
-                        #[cfg(feature = "clickhouse")]
-                        if let Some(ref ch_config) = config.clickhouse {
-                            use crate::agents::pool::PoolDriver;
-                            clickhouse_agent_handle = Some(
-                                crate::agents::pool::ClickHousePoolAgent::spawn(
-                                    runtime,
-                                    ch_config.clone(),
-                                    shared_clickhouse_client.clone(),
-                                )
-                                .await,
-                            );
-                        }
-                    });
-                });
-            } else if runtime_supports_block_in_place() == Some(false) {
-                let err = crate::error::Error::Internal(
-                    "database/cache/events agents are configured but the tokio runtime is \
-                     single-threaded, so they cannot be spawned from ServiceBuilder::build(); \
-                     use a multi-threaded runtime (#[tokio::main], or \
-                     #[tokio::test(flavor = \"multi_thread\")] in tests)"
-                        .to_string(),
-                );
-                tracing::error!("{}", err);
-                record_startup_error(&mut startup_error, err);
+        let mut state = self
+            .state
+            .take()
+            .unwrap_or_else(|| AppState::new(config.clone()));
+        state.set_config(config.clone());
+        let mut agent_runtime = None;
+        if startup_error.is_none() {
+            match actors::start(&mut state, std::mem::take(&mut self.actor_extensions)) {
+                Ok(actors) => agent_runtime = actors,
+                Err(error) => record_startup_error(&mut startup_error, error),
             }
-
-            self.broker()
-        } else {
-            None
-        };
-
-        #[cfg(feature = "audit")]
-        let mut active_audit_storage = None;
-        // Spawn audit agent if configured
-        #[cfg(feature = "audit")]
-        let audit_logger: Option<crate::audit::AuditLogger> = {
-            let audit_config = config.audit.clone().unwrap_or_default();
-            if audit_config.enabled {
-                let service_name = config.service.name.clone();
-
-                // Attach DB-backed storage for whichever database feature is active.
-                // Pool agents connect asynchronously, so the selected backend resolves
-                // lazily: it holds the shared pool handle and builds the concrete
-                // storage (running its append-only DDL) on first use, once connected.
-                // Until then the agent runs on the in-memory chain + syslog.
-                let storage: Option<std::sync::Arc<dyn crate::audit::AuditStorage>> =
-                    crate::audit::wiring::select_audit_storage(
-                        &crate::audit::wiring::AuditStorageHandles {
-                            #[cfg(feature = "database")]
-                            db_pool: shared_db_pool.clone(),
-                            #[cfg(feature = "mssql")]
-                            mssql_pool: shared_mssql_pool.clone(),
-                            #[cfg(feature = "turso")]
-                            turso_db: shared_turso_db.clone(),
-                            #[cfg(feature = "surrealdb")]
-                            surrealdb_client: shared_surrealdb_client.clone(),
-                            #[cfg(feature = "clickhouse")]
-                            clickhouse_client: shared_clickhouse_client.clone(),
-                        },
-                    );
-
-                match runtime_supports_block_in_place() {
-                    Some(true) => tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(async {
-                            // Initialize agent runtime if not already done
-                            if self.agent_runtime.is_none() {
-                                self.agent_runtime =
-                                    Some(acton_reactive::prelude::ActonApp::launch_async().await);
-                            }
-
-                            if let Some(ref mut runtime) = self.agent_runtime {
-                                match crate::audit::AuditAgent::spawn_logger(
-                                    runtime,
-                                    audit_config,
-                                    storage.clone(),
-                                    service_name,
-                                )
-                                .await
-                                {
-                                    Ok(logger) => {
-                                        active_audit_storage = storage;
-                                        Some(logger)
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Failed to spawn audit agent: {}", e);
-                                        None
-                                    }
-                                }
-                            } else {
-                                tracing::warn!("No agent runtime available for audit agent");
-                                None
-                            }
-                        })
-                    }),
-                    Some(false) => {
-                        let err = crate::error::Error::Internal(
-                            "audit logging is enabled (the default) but the tokio runtime is \
-                             single-threaded, so the audit agent cannot be spawned from \
-                             ServiceBuilder::build(); use a multi-threaded runtime \
-                             (#[tokio::main], or #[tokio::test(flavor = \"multi_thread\")] in \
-                             tests) or set [audit] enabled = false"
-                                .to_string(),
-                        );
-                        tracing::error!("{}", err);
-                        record_startup_error(&mut startup_error, err);
-                        None
-                    }
-                    None => {
-                        tracing::warn!("No tokio runtime available for audit agent");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        };
-
-        // Config fingerprinting and ConfigLoaded audit event (NIST CM-3)
-        #[cfg(feature = "audit")]
-        let config_fingerprint: Option<String> = {
-            if let Some(ref logger) = audit_logger {
-                let audit_cfg = logger.config();
-                if audit_cfg.audit_config_events {
-                    match serde_json::to_value(&config) {
-                        Ok(config_value) => {
-                            let redacted = crate::audit::config_audit::redact_config(&config_value);
-                            let fingerprint =
-                                crate::audit::config_audit::compute_config_fingerprint(&redacted);
-
-                            let event = crate::audit::config_audit::build_config_loaded_event(
-                                &config.service.name,
-                                &fingerprint,
-                                &redacted,
-                                &config.service.environment,
-                            );
-
-                            let logger_clone = logger.clone();
-                            // Transitively guarded: an `AuditLogger` only exists
-                            // when the audit-agent spawn above took its
-                            // `Some(true)` (multi-threaded) branch, so the
-                            // runtime flavor is already known to be safe here.
-                            tokio::task::block_in_place(|| {
-                                tokio::runtime::Handle::current()
-                                    .block_on(async { logger_clone.log(event).await })
-                            });
-
-                            tracing::info!(
-                                config_hash = %fingerprint,
-                                "ConfigLoaded audit event emitted (CM-3)"
-                            );
-
-                            Some(fingerprint)
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to serialize config for audit fingerprint: {}",
-                                e
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        // Spawn key rotation agent if configured (requires auth + a DB backend)
-        #[cfg(feature = "auth")]
-        let key_manager: Option<std::sync::Arc<crate::auth::key_rotation::KeyManager>> = {
-            let kr_enabled = config
-                .auth
-                .as_ref()
-                .and_then(|a| a.key_rotation.as_ref())
-                .is_some_and(|kr| kr.enabled);
-
-            if kr_enabled {
-                Self::init_key_rotation(
-                    &mut self,
-                    &config,
-                    #[cfg(feature = "database")]
-                    &shared_db_pool,
-                    #[cfg(feature = "mssql")]
-                    &shared_mssql_pool,
-                    #[cfg(feature = "turso")]
-                    &shared_turso_db,
-                    #[cfg(feature = "surrealdb")]
-                    &shared_surrealdb_client,
-                    #[cfg(feature = "audit")]
-                    &audit_logger,
-                    &mut startup_error,
-                )
-            } else {
-                None
-            }
-        };
-
-        // Spawn background worker agent if configured
-        let background_worker: Option<crate::agents::BackgroundWorker> = {
-            let bw_config = config.background_worker.clone().unwrap_or_default();
-            if bw_config.enabled {
-                match runtime_supports_block_in_place() {
-                    Some(true) => tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(async {
-                            if self.agent_runtime.is_none() {
-                                self.agent_runtime =
-                                    Some(acton_reactive::prelude::ActonApp::launch_async().await);
-                            }
-                            if let Some(ref mut runtime) = self.agent_runtime {
-                                match crate::agents::BackgroundWorker::spawn(runtime, &bw_config)
-                                    .await
-                                {
-                                    Ok(worker) => {
-                                        tracing::info!("Background worker agent spawned");
-                                        Some(worker)
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Failed to spawn background worker: {}", e);
-                                        None
-                                    }
-                                }
-                            } else {
-                                tracing::warn!("No agent runtime available for background worker");
-                                None
-                            }
-                        })
-                    }),
-                    Some(false) => {
-                        let err = crate::error::Error::Internal(
-                            "the background worker is enabled but the tokio runtime is \
-                             single-threaded, so its agent cannot be spawned from \
-                             ServiceBuilder::build(); use a multi-threaded runtime \
-                             (#[tokio::main], or #[tokio::test(flavor = \"multi_thread\")] in \
-                             tests) or set [background_worker] enabled = false"
-                                .to_string(),
-                        );
-                        tracing::error!("{}", err);
-                        record_startup_error(&mut startup_error, err);
-                        None
-                    }
-                    None => {
-                        tracing::warn!("No tokio runtime available for background worker");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        };
-
-        // Spawn actor extensions under a supervisor if any were registered
-        let pending_extensions = std::mem::take(&mut self.actor_extensions);
-        let actor_extensions = if !pending_extensions.is_empty() {
-            match runtime_supports_block_in_place() {
-                Some(true) => tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        // Initialize agent runtime if not already done (e.g., no pool features enabled)
-                        if self.agent_runtime.is_none() {
-                            tracing::debug!(
-                                "Initializing acton-reactive agent runtime for actor extensions"
-                            );
-                            self.agent_runtime =
-                                Some(acton_reactive::prelude::ActonApp::launch_async().await);
-                        }
-
-                        let runtime = self.init_agent_runtime();
-
-                        // Spawn the extensions supervisor
-                        let supervisor = runtime
-                            .new_supervisor::<crate::extensions::ExtensionsSupervisorState>(
-                                acton_reactive::prelude::SupervisionStrategy::OneForOne,
-                            );
-                        let supervisor_handle = supervisor.start().await;
-                        tracing::info!("Extensions supervisor spawned");
-
-                        // Spawn each user actor under supervision
-                        let mut handles = std::collections::HashMap::new();
-                        for (index, ext) in pending_extensions.iter().enumerate() {
-                            match ext.spawn(&supervisor_handle, runtime, index).await {
-                                Ok((type_id, child)) => {
-                                    handles.insert(type_id, child);
-                                }
-                                Err(e) => {
-                                    tracing::error!("Failed to spawn actor extension: {}", e);
-                                }
-                            }
-                        }
-
-                        crate::extensions::ActorExtensions::from(handles)
-                    })
-                }),
-                Some(false) => {
-                    let err = crate::error::Error::Internal(
-                        "actor extensions are registered but the tokio runtime is \
-                         single-threaded, so they cannot be spawned from \
-                         ServiceBuilder::build(); use a multi-threaded runtime \
-                         (#[tokio::main], or #[tokio::test(flavor = \"multi_thread\")] in \
-                         tests) or stop registering actor extensions"
-                            .to_string(),
-                    );
-                    tracing::error!("{}", err);
-                    record_startup_error(&mut startup_error, err);
-                    crate::extensions::ActorExtensions::default()
-                }
-                None => {
-                    tracing::warn!("No tokio runtime available, skipping actor extension spawning");
-                    crate::extensions::ActorExtensions::default()
-                }
-            }
-        } else {
-            crate::extensions::ActorExtensions::default()
-        };
-
-        // When no pool features are enabled, the runtime may still have been
-        // initialized for actor extensions. Provide the broker if available.
-        #[cfg(not(any(
-            feature = "database",
-            feature = "cache",
-            feature = "events",
-            feature = "turso",
-            feature = "surrealdb",
-            feature = "clickhouse",
-            feature = "mssql"
-        )))]
-        let broker_handle: Option<acton_reactive::prelude::ActorHandle> = self.broker();
-
-        // Pool features enabled, but no pool agents needed (e.g. only actor
-        // extensions). The actor-extension spawn block above may have
-        // initialized the runtime; pick up the broker now if it is available.
-        #[cfg(any(
-            feature = "database",
-            feature = "cache",
-            feature = "events",
-            feature = "turso",
-            feature = "surrealdb",
-            feature = "clickhouse",
-            feature = "mssql"
-        ))]
-        if broker_handle.is_none() {
-            broker_handle = self.broker();
         }
-
-        let routes = self.routes.unwrap_or_default();
-
-        // Build AppState with agent-managed pools
-        let mut state = if let Some(provided_state) = self.state {
-            provided_state
-        } else {
-            let mut state = AppState::new(config.clone());
-
-            // Set broker handle for event broadcasting
-            if let Some(broker) = broker_handle {
-                state.set_broker(broker);
-            }
-
-            // Set shared pool storage (agents will update these when connected)
-            #[cfg(feature = "database")]
-            if let Some(pool) = shared_db_pool {
-                state.set_db_pool_storage(pool);
-            }
-            #[cfg(feature = "mssql")]
-            if let Some(pool) = shared_mssql_pool {
-                state.set_mssql_pool_storage(pool);
-            }
-
-            #[cfg(feature = "cache")]
-            if let Some(pool) = shared_redis_pool {
-                state.set_redis_pool_storage(pool);
-            }
-
-            #[cfg(feature = "events")]
-            if let Some(client) = shared_nats_client {
-                state.set_nats_client_storage(client);
-            }
-
-            #[cfg(feature = "turso")]
-            if let Some(db) = shared_turso_db {
-                state.set_turso_db_storage(db);
-            }
-
-            #[cfg(feature = "surrealdb")]
-            if let Some(client) = shared_surrealdb_client {
-                state.set_surrealdb_client_storage(client);
-            }
-
-            #[cfg(feature = "clickhouse")]
-            if let Some(client) = shared_clickhouse_client {
-                state.set_clickhouse_client_storage(client);
-            }
-
-            #[cfg(feature = "audit")]
-            if let Some(ref logger) = audit_logger {
-                state.set_audit_logger(logger.clone());
-                if let Some(storage) = active_audit_storage {
-                    state.set_audit_storage(storage);
-                }
-            }
-
-            #[cfg(feature = "audit")]
-            if let Some(ref fp) = config_fingerprint {
-                state.set_config_fingerprint(fp.clone());
-            }
-
-            #[cfg(feature = "auth")]
-            if let Some(ref km) = key_manager {
-                state.set_key_manager(km.clone());
-            }
-
-            if let Some(ref worker) = background_worker {
-                state.set_background_worker(worker.clone());
-            }
-
-            if !actor_extensions.is_empty() {
-                state.set_actor_extensions(actor_extensions);
-            }
-
-            state
-        };
+        #[cfg(feature = "audit")]
+        let audit_logger = state.audit_logger().cloned();
+        #[cfg(feature = "auth")]
+        let key_manager = state.key_manager().cloned();
 
         let token_revocation = if let Some(revocation) = self.token_revocation {
             Some(revocation)
@@ -1543,7 +886,7 @@ where
             .is_some_and(|audit| audit.enabled && audit.drift_endpoint_enabled);
 
         // Handle both types of versioned routes
-        let app = match routes {
+        let app = match self.routes.take().unwrap_or_default() {
             VersionedRoutes::WithState(router) => {
                 // Health routes already added, just attach state
                 #[cfg(feature = "audit")]
@@ -2442,6 +1785,12 @@ where
             None => None,
         };
 
+        // Even the infallible builder must release a partial actor system.
+        // A caller may retain the rejected service to inspect its state.
+        if startup_error.is_some() {
+            drop(agent_runtime.take());
+        }
+
         ActonService {
             config,
             state: state_clone,
@@ -2467,7 +1816,7 @@ where
             grpc_tls_handshake_timeout,
             #[cfg(feature = "tls")]
             tls_reload_on_sighup,
-            agent_runtime: self.agent_runtime,
+            agent_runtime,
             startup_error,
             listener: self.listener.take(),
             #[cfg(feature = "prometheus-metrics")]
@@ -2494,203 +1843,6 @@ where
             Some(e) => Err(e),
             None => Ok(service),
         }
-    }
-
-    /// Initialize key rotation subsystem if enabled and a DB backend is available
-    ///
-    /// Creates the appropriate storage backend, initializes the KeyManager,
-    /// runs storage initialization (table creation), refreshes the key cache,
-    /// and spawns the KeyRotationAgent for periodic rotation checks.
-    ///
-    /// Returns `Some(Arc<KeyManager>)` on success, `None` if no DB backend is
-    /// available or initialization fails.
-    #[cfg(feature = "auth")]
-    #[allow(unused_variables)]
-    fn init_key_rotation(
-        builder: &mut Self,
-        config: &Config<T>,
-        #[cfg(feature = "database")] shared_db_pool: &Option<crate::agents::SharedDbPool>,
-        #[cfg(feature = "mssql")] shared_mssql_pool: &Option<crate::agents::SharedMssqlPool>,
-        #[cfg(feature = "turso")] shared_turso_db: &Option<crate::agents::SharedTursoDb>,
-        #[cfg(feature = "surrealdb")] shared_surrealdb_client: &Option<
-            crate::agents::SharedSurrealDb,
-        >,
-        #[cfg(feature = "audit")] audit_logger: &Option<crate::audit::AuditLogger>,
-        startup_error: &mut Option<crate::error::Error>,
-    ) -> Option<std::sync::Arc<crate::auth::key_rotation::KeyManager>> {
-        let kr_config = config
-            .auth
-            .as_ref()
-            .and_then(|a| a.key_rotation.as_ref())
-            .cloned()?;
-
-        // Checked up front, before storage resolution, so an unusable runtime
-        // is reported even when no database backend has connected yet.
-        match runtime_supports_block_in_place() {
-            Some(true) => {}
-            Some(false) => {
-                let err = crate::error::Error::Internal(
-                    "key rotation is enabled but the tokio runtime is single-threaded, so its \
-                     storage cannot be initialized and its agent cannot be spawned from \
-                     ServiceBuilder::build(); use a multi-threaded runtime (#[tokio::main], or \
-                     #[tokio::test(flavor = \"multi_thread\")] in tests) or set \
-                     [auth.key_rotation] enabled = false"
-                        .to_string(),
-                );
-                tracing::error!("{}", err);
-                record_startup_error(startup_error, err);
-                return None;
-            }
-            None => {
-                tracing::warn!("No tokio runtime available for key rotation initialization");
-                return None;
-            }
-        }
-
-        let service_name = config.service.name.clone();
-
-        // Try to create a storage backend from available DB pools.
-        // The pool may not be connected yet (agents connect asynchronously),
-        // so we attempt to read the shared lock. If the pool is not available
-        // yet we log a warning and skip key rotation initialization -- the
-        // KeyRotationAgent's periodic tick will retry once pools are ready.
-        let storage: Option<std::sync::Arc<dyn crate::auth::key_rotation::KeyRotationStorage>> = {
-            #[allow(unused_mut)]
-            let mut s: Option<
-                std::sync::Arc<dyn crate::auth::key_rotation::KeyRotationStorage>,
-            > = None;
-
-            #[cfg(feature = "database")]
-            if s.is_none() {
-                if let Some(ref pool_lock) = shared_db_pool {
-                    if let Ok(guard) = pool_lock.try_read() {
-                        if let Some(ref pool) = *guard {
-                            s = Some(std::sync::Arc::new(
-                                crate::auth::key_rotation::PgKeyRotationStorage::new(pool.clone()),
-                            ));
-                            tracing::debug!("Key rotation using PostgreSQL storage");
-                        }
-                    }
-                }
-            }
-
-            #[cfg(feature = "mssql")]
-            if s.is_none() {
-                if let Some(ref pool_lock) = shared_mssql_pool {
-                    if let Ok(guard) = pool_lock.try_read() {
-                        if let Some(ref pool) = *guard {
-                            s = Some(std::sync::Arc::new(
-                                crate::auth::key_rotation::MssqlKeyRotationStorage::new(
-                                    pool.clone(),
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-
-            #[cfg(feature = "turso")]
-            if s.is_none() {
-                if let Some(ref db_lock) = shared_turso_db {
-                    if let Ok(guard) = db_lock.try_read() {
-                        if let Some(ref db) = *guard {
-                            s = Some(std::sync::Arc::new(
-                                crate::auth::key_rotation::TursoKeyRotationStorage::new(db.clone()),
-                            ));
-                            tracing::debug!("Key rotation using Turso storage");
-                        }
-                    }
-                }
-            }
-
-            #[cfg(feature = "surrealdb")]
-            if s.is_none() {
-                if let Some(ref client_lock) = shared_surrealdb_client {
-                    if let Ok(guard) = client_lock.try_read() {
-                        if let Some(ref client) = *guard {
-                            s = Some(std::sync::Arc::new(
-                                crate::auth::key_rotation::SurrealKeyRotationStorage::new(
-                                    client.clone(),
-                                ),
-                            ));
-                            tracing::debug!("Key rotation using SurrealDB storage");
-                        }
-                    }
-                }
-            }
-
-            s
-        };
-
-        let storage = match storage {
-            Some(s) => s,
-            None => {
-                tracing::warn!(
-                    "Key rotation enabled but no database pool is available yet. \
-                     Key rotation will not start until a database backend connects."
-                );
-                return None;
-            }
-        };
-
-        // Create key manager and initialize storage + cache
-        let key_manager = crate::auth::key_rotation::KeyManager::new(
-            storage,
-            service_name.clone(),
-            kr_config.clone(),
-        );
-
-        // The runtime flavor was verified above, so `block_in_place` is safe here.
-        let init_result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                // Initialize storage (create tables/indexes)
-                key_manager.storage().initialize().await?;
-
-                // Populate the in-memory cache from storage
-                key_manager.refresh_cache().await?;
-
-                Ok::<(), crate::error::Error>(())
-            })
-        });
-
-        if let Err(e) = init_result {
-            tracing::error!("Failed to initialize key rotation storage: {}", e);
-            return None;
-        }
-
-        let km_arc = std::sync::Arc::new(key_manager.clone());
-
-        // Spawn the KeyRotationAgent. The runtime flavor was verified above.
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                // Initialize agent runtime if not already done
-                if builder.agent_runtime.is_none() {
-                    builder.agent_runtime =
-                        Some(acton_reactive::prelude::ActonApp::launch_async().await);
-                }
-
-                if let Some(ref mut runtime) = builder.agent_runtime {
-                    match crate::auth::key_rotation::KeyRotationAgent::spawn(
-                        runtime,
-                        key_manager,
-                        kr_config,
-                        #[cfg(feature = "audit")]
-                        audit_logger.clone(),
-                    )
-                    .await
-                    {
-                        Ok(_handle) => {
-                            tracing::info!("Key rotation agent spawned");
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to spawn key rotation agent: {}", e);
-                        }
-                    }
-                }
-            });
-        });
-
-        Some(km_arc)
     }
 
     /// Apply middleware stack based on configuration
@@ -2933,7 +2085,7 @@ where
     /// Whether either TLS section asked for `SIGHUP`-driven reloading.
     #[cfg(feature = "tls")]
     tls_reload_on_sighup: bool,
-    agent_runtime: Option<acton_reactive::prelude::ActorRuntime>,
+    agent_runtime: Option<crate::agents::ActorSystem>,
     /// Fatal misconfiguration recorded during `build()`. `serve()` returns this
     /// before binding any listener, so a service that could not honour its
     /// configured security posture never accepts a connection.
@@ -3236,8 +2388,8 @@ where
 /// system actually assigned, which differ from the configuration when a port
 /// is `0`, and [`serve`](Self::serve) then accepts on exactly those sockets.
 ///
-/// Dropping it without serving closes every socket it holds; no task is
-/// running on its behalf.
+/// Dropping it without serving closes the sockets and stops service-owned
+/// actors. No listener accepts traffic until serving starts.
 #[must_use = "a BoundService holds its sockets open but accepts nothing until `serve()` is awaited"]
 pub struct BoundService<T = ()>
 where
@@ -3427,16 +2579,10 @@ where
             supervisor.drain().await;
             tracing::info!("Server shutdown complete");
 
-            #[cfg(feature = "audit")]
-            if let Some(logger) = service.state.audit_logger() {
-                if let Err(error) = logger.shutdown().await {
-                    supervisor.record(error.to_string());
-                }
-            }
             if let Some(mut runtime) = service.agent_runtime.take() {
                 tracing::info!("Shutting down agent runtime...");
                 if let Err(e) = runtime.shutdown_all().await {
-                    tracing::error!("Agent runtime shutdown error: {}", e);
+                    supervisor.record(format!("agent shutdown failed: {e}"));
                 }
                 tracing::info!("Agent runtime shutdown complete");
             }
@@ -3452,16 +2598,10 @@ where
             return supervisor.finish();
         }
 
-        #[cfg(feature = "audit")]
-        if let Some(logger) = service.state.audit_logger() {
-            if let Err(error) = logger.shutdown().await {
-                supervisor.record(error.to_string());
-            }
-        }
         if let Some(mut runtime) = service.agent_runtime.take() {
             tracing::info!("Shutting down agent runtime...");
             if let Err(e) = runtime.shutdown_all().await {
-                tracing::error!("Agent runtime shutdown error: {}", e);
+                supervisor.record(format!("agent shutdown failed: {e}"));
             }
             tracing::info!("Agent runtime shutdown complete");
         }
@@ -3634,7 +2774,7 @@ mod tests {
                     #[cfg(feature = "windows-auth")]
                     windows: None,
                 }),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .err()
@@ -3668,7 +2808,7 @@ mod tests {
                     #[cfg(feature = "windows-auth")]
                     windows: None,
                 }),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .err()
@@ -3697,7 +2837,7 @@ mod tests {
                     #[cfg(feature = "windows-auth")]
                     windows: None,
                 }),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .err()
@@ -3734,7 +2874,7 @@ mod tests {
                     #[cfg(feature = "windows-auth")]
                     windows: None,
                 }),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .expect("a coherent caller-auth configuration must build");
@@ -3795,7 +2935,7 @@ mod tests {
         let error = ServiceBuilder::new()
             .with_config(Config::<()> {
                 tls: Some(tls),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .err()
@@ -3838,7 +2978,7 @@ mod tests {
                     timeout_secs: 30,
                     proto: Default::default(),
                 }),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .err()
@@ -3866,7 +3006,7 @@ mod tests {
         ServiceBuilder::new()
             .with_config(Config::<()> {
                 tls: Some(tls),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .expect("a positive interval and SIGHUP reloading must build");
@@ -3888,7 +3028,7 @@ mod tests {
         let mut service = ServiceBuilder::new()
             .with_config(Config::<()> {
                 tls: Some(tls),
-                ..Default::default()
+                ..config_without_audit()
             })
             .with_tls_reload(move |handle| {
                 let _ = tx.send(handle);
@@ -3920,14 +3060,13 @@ mod tests {
     #[cfg(feature = "tls")]
     #[tokio::test(flavor = "multi_thread")]
     async fn tls_reload_hook_is_skipped_when_only_static_sources_exist() {
-        use crate::config::Config;
         use crate::prelude::ServiceBuilder;
         use std::sync::mpsc;
 
         let (tx, rx) = mpsc::channel();
 
         let mut service = ServiceBuilder::new()
-            .with_config(Config::<()>::default())
+            .with_config(config_without_audit())
             // An injected `ServerConfig` has no files behind it.
             .with_tls_config(test_server_config())
             .with_tls_reload(move |handle| {
@@ -3948,14 +3087,13 @@ mod tests {
     #[cfg(feature = "tls")]
     #[tokio::test(flavor = "multi_thread")]
     async fn tls_reload_hook_is_skipped_when_no_tls_is_configured() {
-        use crate::config::Config;
         use crate::prelude::ServiceBuilder;
         use std::sync::mpsc;
 
         let (tx, rx) = mpsc::channel();
 
         let mut service = ServiceBuilder::new()
-            .with_config(Config::<()>::default())
+            .with_config(config_without_audit())
             .with_tls_reload(move |handle| {
                 let _ = tx.send(handle);
             })
@@ -3984,7 +3122,7 @@ mod tests {
         let service = ServiceBuilder::new()
             .with_config(Config::<()> {
                 tls: Some(tls),
-                ..Default::default()
+                ..config_without_audit()
             })
             .try_build()
             .expect("build");
@@ -4009,11 +3147,10 @@ mod tests {
     #[cfg(feature = "tls")]
     #[test]
     fn tls_config_source_accessor_is_none_without_tls() {
-        use crate::config::Config;
         use crate::prelude::ServiceBuilder;
 
         let service = ServiceBuilder::new()
-            .with_config(Config::<()>::default())
+            .with_config(config_without_audit())
             .try_build()
             .expect("build");
 
@@ -4043,7 +3180,7 @@ mod tests {
                 reload_on_sighup: false,
                 handshake_timeout_secs: None,
             }),
-            ..Default::default()
+            ..config_without_audit()
         };
 
         let error = ServiceBuilder::new()
@@ -4099,7 +3236,7 @@ mod tests {
         });
         let config = Config::<()> {
             grpc,
-            ..Default::default()
+            ..config_without_audit()
         };
 
         let result = ServiceBuilder::new().with_config(config).try_build();
@@ -4129,7 +3266,7 @@ mod tests {
                 reload_on_sighup: false,
                 handshake_timeout_secs: None,
             }),
-            ..Default::default()
+            ..config_without_audit()
         };
 
         assert!(
@@ -4162,7 +3299,7 @@ mod tests {
                 reload_on_sighup: false,
                 handshake_timeout_secs: None,
             }),
-            ..Default::default()
+            ..config_without_audit()
         };
 
         let result = ServiceBuilder::new()
@@ -4208,11 +3345,7 @@ mod tests {
         );
     }
 
-    /// Base config for the current-thread guard tests below.
-    ///
-    /// Audit is enabled by default and its own guard fires first, so it is
-    /// switched off here — otherwise the audit startup error would mask the
-    /// subsystem actually under test.
+    /// Keep independent builder checks isolated from audit runtime startup.
     #[cfg(test)]
     fn config_without_audit() -> crate::config::Config<()> {
         let base = crate::config::Config::<()>::default();
@@ -5443,7 +4576,7 @@ mod revocation_tests {
         });
         let state = AppState::new(config.clone());
         let db = Arc::new(libsql::Builder::new_local(&path).build().await.unwrap());
-        *state.turso_lock().write().await = Some(db.clone());
+        *state.turso_lock().storage().write().await = Some(db.clone());
         let service = ServiceBuilder::new()
             .with_config(config)
             .with_state(state.clone())
@@ -5493,7 +4626,7 @@ mod revocation_tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
-        *state.turso_lock().write().await = None;
+        *state.turso_lock().storage().write().await = None;
         assert_eq!(
             service
                 .app

@@ -3,33 +3,48 @@
 //! This module provides `AppState` for managing shared application state
 //! including configuration, connection pools, and agent handles.
 //!
-//! ## Agent-Based Connection Management
-//!
-//! When using `ServiceBuilder::build_with_agents()`, connection pools are
-//! managed by reactive agents that provide:
-//!
-//! - **Automatic reconnection**: Built-in retry with exponential backoff
-//! - **Health monitoring**: Aggregated via `HealthMonitorAgent`
-//! - **Graceful shutdown**: Coordinated cleanup via agent lifecycle hooks
-//! - **Event broadcasting**: Notify subscribers of pool state changes
-//!
-//! The agents populate the shared pool storage (`Arc<RwLock<Option<Pool>>>`)
-//! when connections are established. The `db()`, `redis()`, and `nats()`
-//! accessors read directly from this shared state for fast, lock-minimal access.
+//! Each pool actor publishes its client after connection. The service and
+//! standalone state builders share that lifecycle. Handlers read snapshots
+//! directly and can query agent health without competing for a client.
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::Arc;
 
+use tokio::sync::RwLock;
+
 #[cfg(any(
     feature = "database",
-    feature = "cache",
-    feature = "events",
+    feature = "mssql",
     feature = "turso",
     feature = "surrealdb",
-    feature = "clickhouse",
-    feature = "mssql"
+    feature = "cache",
+    feature = "events",
+    feature = "clickhouse"
 ))]
-use tokio::sync::RwLock;
+mod pools;
+
+/// A clonable view of an actor-owned client. Readers get owned snapshots so
+/// they cannot hold a write lock or delay pool shutdown while doing I/O.
+#[derive(Clone)]
+pub struct PoolReader<C>(Arc<RwLock<Option<C>>>);
+
+impl<C> Default for PoolReader<C> {
+    fn default() -> Self {
+        Self(Arc::new(RwLock::new(None)))
+    }
+}
+
+impl<C: Clone> PoolReader<C> {
+    /// Snapshot the connected client, if available.
+    pub async fn read(&self) -> Option<C> {
+        self.0.read().await.clone()
+    }
+
+    /// Get a snapshot without waiting for a concurrent publication.
+    pub fn try_read(&self) -> std::result::Result<Option<C>, tokio::sync::TryLockError> {
+        self.0.try_read().map(|current| current.clone())
+    }
+}
 
 #[cfg(feature = "database")]
 use sqlx::PgPool;
@@ -74,27 +89,30 @@ where
 {
     config: Arc<Config<T>>,
 
-    // Traditional pool storage (used when agents are not configured)
+    // Clones of standalone states keep their connection actors alive.
+    pub(crate) pool_owner: Option<Arc<crate::agents::ActorSystem>>,
+    pool_agents: std::collections::BTreeMap<&'static str, ActorHandle>,
+
     #[cfg(feature = "database")]
-    db_pool: Arc<RwLock<Option<PgPool>>>,
+    db_pool: PoolReader<PgPool>,
 
     #[cfg(feature = "mssql")]
-    mssql_pool: Arc<RwLock<Option<MssqlPool>>>,
+    mssql_pool: PoolReader<MssqlPool>,
 
     #[cfg(feature = "turso")]
-    turso_db: Arc<RwLock<Option<Arc<libsql::Database>>>>,
+    turso_db: PoolReader<Arc<libsql::Database>>,
 
     #[cfg(feature = "cache")]
-    redis_pool: Arc<RwLock<Option<RedisPool>>>,
+    redis_pool: PoolReader<RedisPool>,
 
     #[cfg(feature = "events")]
-    nats_client: Arc<RwLock<Option<NatsClient>>>,
+    nats_client: PoolReader<NatsClient>,
 
     #[cfg(feature = "surrealdb")]
-    surrealdb_client: Arc<RwLock<Option<Arc<crate::surrealdb_backend::SurrealClient>>>>,
+    surrealdb_client: PoolReader<Arc<crate::surrealdb_backend::SurrealClient>>,
 
     #[cfg(feature = "clickhouse")]
-    clickhouse_client: Arc<RwLock<Option<clickhouse::Client>>>,
+    clickhouse_client: PoolReader<clickhouse::Client>,
 
     /// Audit logger for emitting audit events
     #[cfg(feature = "audit")]
@@ -116,6 +134,9 @@ where
 
     token_revocation: Option<Arc<dyn crate::middleware::TokenRevocation>>,
 
+    #[cfg(feature = "websocket")]
+    pub(crate) room_manager: Option<ActorHandle>,
+
     /// Background worker for managed background tasks
     background_worker: Option<crate::agents::BackgroundWorker>,
 
@@ -134,38 +155,7 @@ where
     T: Serialize + DeserializeOwned + Clone + Default + Send + Sync + 'static,
 {
     fn default() -> Self {
-        Self {
-            config: Arc::new(Config::<T>::default()),
-            #[cfg(feature = "database")]
-            db_pool: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "mssql")]
-            mssql_pool: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "turso")]
-            turso_db: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "cache")]
-            redis_pool: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "events")]
-            nats_client: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "surrealdb")]
-            surrealdb_client: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "clickhouse")]
-            clickhouse_client: Arc::new(RwLock::new(None)),
-            #[cfg(feature = "audit")]
-            audit_logger: None,
-            #[cfg(feature = "audit")]
-            audit_storage: None,
-            #[cfg(feature = "audit")]
-            config_fingerprint: None,
-            #[cfg(feature = "accounts")]
-            account_service: None,
-            #[cfg(feature = "auth")]
-            key_manager: None,
-            token_revocation: None,
-            background_worker: None,
-            broker: None,
-            actor_extensions: crate::extensions::ActorExtensions::default(),
-            health_checks: crate::checks::HealthChecks::default(),
-        }
+        Self::new(Config::default())
     }
 }
 
@@ -192,20 +182,22 @@ where
     pub fn new(config: Config<T>) -> Self {
         Self {
             config: Arc::new(config),
+            pool_owner: None,
+            pool_agents: Default::default(),
             #[cfg(feature = "database")]
-            db_pool: Arc::new(RwLock::new(None)),
+            db_pool: PoolReader::default(),
             #[cfg(feature = "mssql")]
-            mssql_pool: Arc::new(RwLock::new(None)),
+            mssql_pool: PoolReader::default(),
             #[cfg(feature = "turso")]
-            turso_db: Arc::new(RwLock::new(None)),
+            turso_db: PoolReader::default(),
             #[cfg(feature = "cache")]
-            redis_pool: Arc::new(RwLock::new(None)),
+            redis_pool: PoolReader::default(),
             #[cfg(feature = "events")]
-            nats_client: Arc::new(RwLock::new(None)),
+            nats_client: PoolReader::default(),
             #[cfg(feature = "surrealdb")]
-            surrealdb_client: Arc::new(RwLock::new(None)),
+            surrealdb_client: PoolReader::default(),
             #[cfg(feature = "clickhouse")]
-            clickhouse_client: Arc::new(RwLock::new(None)),
+            clickhouse_client: PoolReader::default(),
             #[cfg(feature = "audit")]
             audit_logger: None,
             #[cfg(feature = "audit")]
@@ -217,6 +209,8 @@ where
             #[cfg(feature = "auth")]
             key_manager: None,
             token_revocation: None,
+            #[cfg(feature = "websocket")]
+            room_manager: None,
             background_worker: None,
             broker: None,
             actor_extensions: crate::extensions::ActorExtensions::default(),
@@ -245,199 +239,123 @@ where
         self.health_checks = checks;
     }
 
-    /// Get the database pool
-    ///
-    /// Returns a cloned PgPool if available. PgPool uses Arc internally,
-    /// so cloning is cheap.
-    ///
-    /// When using agent-based pool management, the pool is automatically
-    /// populated by the `DatabasePoolAgent` when the connection is established.
-    /// The agent handles reconnection, health monitoring, and graceful shutdown.
+    /// Get the connected PostgreSQL client, if available.
     #[cfg(feature = "database")]
     pub async fn db(&self) -> Option<PgPool> {
-        self.db_pool.read().await.clone()
+        self.db_pool.read().await
     }
 
-    /// Get direct access to the database pool RwLock
-    ///
-    /// Use this if you need to check availability without acquiring the pool
+    /// A read-only view of the PostgreSQL client.
     #[cfg(feature = "database")]
-    pub fn db_lock(&self) -> &Arc<RwLock<Option<PgPool>>> {
+    pub fn db_lock(&self) -> &PoolReader<PgPool> {
         &self.db_pool
     }
 
-    /// Set the database pool storage (internal use by ServiceBuilder)
-    ///
-    /// This replaces the internal pool storage with the provided shared storage.
-    /// Pool agents will update this storage when connections are established.
-    #[cfg(feature = "database")]
-    pub(crate) fn set_db_pool_storage(&mut self, storage: Arc<RwLock<Option<PgPool>>>) {
-        self.db_pool = storage;
-    }
-
-    /// Gets the Microsoft SQL Server pool, if it is connected.
+    /// Get the connected SQL Server client, if available.
     #[cfg(feature = "mssql")]
     pub async fn mssql(&self) -> Option<MssqlPool> {
-        self.mssql_pool.read().await.clone()
+        self.mssql_pool.read().await
     }
 
-    /// Gets the shared SQL Server pool storage.
+    /// A read-only view of the SQL Server client.
     #[cfg(feature = "mssql")]
-    pub fn mssql_lock(&self) -> &Arc<RwLock<Option<MssqlPool>>> {
+    pub fn mssql_lock(&self) -> &PoolReader<MssqlPool> {
         &self.mssql_pool
     }
 
-    #[cfg(feature = "mssql")]
-    pub(crate) fn set_mssql_pool_storage(&mut self, storage: Arc<RwLock<Option<MssqlPool>>>) {
-        self.mssql_pool = storage;
-    }
-
-    /// Get the Turso database
-    ///
-    /// Returns a cloned libsql::Database if available. Database uses Arc internally,
-    /// so cloning is cheap.
-    ///
-    /// When using agent-based pool management, the database is automatically
-    /// populated by the `TursoDbAgent` when the connection is established.
-    /// The agent handles reconnection, health monitoring, and graceful shutdown.
+    /// Get the connected Turso client, if available.
     #[cfg(feature = "turso")]
     pub async fn turso(&self) -> Option<Arc<libsql::Database>> {
-        self.turso_db.read().await.clone()
+        self.turso_db.read().await
     }
 
-    /// Get direct access to the Turso database RwLock
-    ///
-    /// Use this if you need to check availability without acquiring the database
+    /// A read-only view of the Turso client.
     #[cfg(feature = "turso")]
-    pub fn turso_lock(&self) -> &Arc<RwLock<Option<Arc<libsql::Database>>>> {
+    pub fn turso_lock(&self) -> &PoolReader<Arc<libsql::Database>> {
         &self.turso_db
     }
 
-    /// Set the Turso database storage (internal use by ServiceBuilder)
-    ///
-    /// This replaces the internal database storage with the provided shared storage.
-    /// Pool agents will update this storage when connections are established.
-    #[cfg(feature = "turso")]
-    pub(crate) fn set_turso_db_storage(
-        &mut self,
-        storage: Arc<RwLock<Option<Arc<libsql::Database>>>>,
-    ) {
-        self.turso_db = storage;
-    }
-
-    /// Get the Redis pool
-    ///
-    /// Returns a cloned RedisPool if available. RedisPool uses Arc internally,
-    /// so cloning is cheap.
-    ///
-    /// When using agent-based pool management, the pool is automatically
-    /// populated by the `RedisPoolAgent` when the connection is established.
-    /// The agent handles reconnection, health monitoring, and graceful shutdown.
-    #[cfg(feature = "cache")]
-    pub async fn redis(&self) -> Option<RedisPool> {
-        self.redis_pool.read().await.clone()
-    }
-
-    /// Get direct access to the Redis pool RwLock
-    #[cfg(feature = "cache")]
-    pub fn redis_lock(&self) -> &Arc<RwLock<Option<RedisPool>>> {
-        &self.redis_pool
-    }
-
-    /// Set the Redis pool storage (internal use by ServiceBuilder)
-    ///
-    /// This replaces the internal pool storage with the provided shared storage.
-    /// Pool agents will update this storage when connections are established.
-    #[cfg(feature = "cache")]
-    pub(crate) fn set_redis_pool_storage(&mut self, storage: Arc<RwLock<Option<RedisPool>>>) {
-        self.redis_pool = storage;
-    }
-
-    /// Get the NATS client
-    ///
-    /// Returns a cloned NatsClient if available. NatsClient uses Arc internally,
-    /// so cloning is cheap.
-    ///
-    /// When using agent-based pool management, the client is automatically
-    /// populated by the `NatsPoolAgent` when the connection is established.
-    /// The agent handles reconnection, health monitoring, and graceful shutdown.
-    #[cfg(feature = "events")]
-    pub async fn nats(&self) -> Option<NatsClient> {
-        self.nats_client.read().await.clone()
-    }
-
-    /// Get direct access to the NATS client RwLock
-    #[cfg(feature = "events")]
-    pub fn nats_lock(&self) -> &Arc<RwLock<Option<NatsClient>>> {
-        &self.nats_client
-    }
-
-    /// Set the NATS client storage (internal use by ServiceBuilder)
-    ///
-    /// This replaces the internal client storage with the provided shared storage.
-    /// Pool agents will update this storage when connections are established.
-    #[cfg(feature = "events")]
-    pub(crate) fn set_nats_client_storage(&mut self, storage: Arc<RwLock<Option<NatsClient>>>) {
-        self.nats_client = storage;
-    }
-
-    /// Get the SurrealDB client
-    ///
-    /// Returns a cloned Arc<SurrealClient> if available.
-    ///
-    /// When using agent-based pool management, the client is automatically
-    /// populated by the `SurrealDbAgent` when the connection is established.
-    /// The agent handles reconnection, health monitoring, and graceful shutdown.
+    /// Get the connected SurrealDB client, if available.
     #[cfg(feature = "surrealdb")]
     pub async fn surrealdb(&self) -> Option<Arc<crate::surrealdb_backend::SurrealClient>> {
-        self.surrealdb_client.read().await.clone()
+        self.surrealdb_client.read().await
     }
 
-    /// Get direct access to the SurrealDB client RwLock
+    /// A read-only view of the SurrealDB client.
     #[cfg(feature = "surrealdb")]
-    pub fn surrealdb_lock(
-        &self,
-    ) -> &Arc<RwLock<Option<Arc<crate::surrealdb_backend::SurrealClient>>>> {
+    pub fn surrealdb_lock(&self) -> &PoolReader<Arc<crate::surrealdb_backend::SurrealClient>> {
         &self.surrealdb_client
     }
 
-    /// Set the SurrealDB client storage (internal use by ServiceBuilder)
-    ///
-    /// This replaces the internal client storage with the provided shared storage.
-    /// Pool agents will update this storage when connections are established.
-    #[cfg(feature = "surrealdb")]
-    pub(crate) fn set_surrealdb_client_storage(
-        &mut self,
-        storage: Arc<RwLock<Option<Arc<crate::surrealdb_backend::SurrealClient>>>>,
-    ) {
-        self.surrealdb_client = storage;
+    /// Get the connected Redis client, if available.
+    #[cfg(feature = "cache")]
+    pub async fn redis(&self) -> Option<RedisPool> {
+        self.redis_pool.read().await
     }
 
-    /// Get the ClickHouse client
-    ///
-    /// Returns a cloned `clickhouse::Client` if available. The client uses `Arc`
-    /// internally, so cloning is cheap.
-    ///
-    /// When using agent-based pool management, the client is automatically
-    /// populated by the `ClickHousePoolAgent` when the connection is established.
+    /// A read-only view of the Redis client.
+    #[cfg(feature = "cache")]
+    pub fn redis_lock(&self) -> &PoolReader<RedisPool> {
+        &self.redis_pool
+    }
+
+    /// Get the connected NATS client, if available.
+    #[cfg(feature = "events")]
+    pub async fn nats(&self) -> Option<NatsClient> {
+        self.nats_client.read().await
+    }
+
+    /// A read-only view of the NATS client.
+    #[cfg(feature = "events")]
+    pub fn nats_lock(&self) -> &PoolReader<NatsClient> {
+        &self.nats_client
+    }
+
+    /// Get the connected ClickHouse client, if available.
     #[cfg(feature = "clickhouse")]
     pub async fn clickhouse(&self) -> Option<clickhouse::Client> {
-        self.clickhouse_client.read().await.clone()
+        self.clickhouse_client.read().await
     }
 
-    /// Get direct access to the ClickHouse client RwLock
+    /// A read-only view of the ClickHouse client.
     #[cfg(feature = "clickhouse")]
-    pub fn clickhouse_lock(&self) -> &Arc<RwLock<Option<clickhouse::Client>>> {
+    pub fn clickhouse_lock(&self) -> &PoolReader<clickhouse::Client> {
         &self.clickhouse_client
     }
 
-    /// Set the ClickHouse client storage (internal use by ServiceBuilder)
-    #[cfg(feature = "clickhouse")]
-    pub(crate) fn set_clickhouse_client_storage(
-        &mut self,
-        storage: Arc<RwLock<Option<clickhouse::Client>>>,
-    ) {
-        self.clickhouse_client = storage;
+    pub(crate) fn set_config(&mut self, config: Config<T>) {
+        self.config = Arc::new(config);
+    }
+
+    #[cfg(feature = "audit")]
+    pub(crate) fn pool_agent(&self, name: &str) -> Option<ActorHandle> {
+        self.pool_agents.get(name).cloned()
+    }
+
+    pub(crate) fn has_pool_config(&self) -> bool {
+        let enabled: &[bool] = &[
+            #[cfg(feature = "database")]
+            self.config.database.is_some(),
+            #[cfg(feature = "mssql")]
+            self.config.database.is_some(),
+            #[cfg(feature = "turso")]
+            self.config.turso.is_some(),
+            #[cfg(feature = "surrealdb")]
+            self.config.surrealdb.is_some(),
+            #[cfg(feature = "cache")]
+            self.config.redis.is_some(),
+            #[cfg(feature = "events")]
+            self.config.nats.is_some(),
+            #[cfg(feature = "clickhouse")]
+            self.config.clickhouse.is_some(),
+        ];
+        enabled.contains(&true)
+    }
+
+    /// The service-owned WebSocket room manager, when configured and enabled.
+    #[cfg(feature = "websocket")]
+    pub fn room_manager(&self) -> Option<&ActorHandle> {
+        self.room_manager.as_ref()
     }
 
     /// Get the agent broker handle for event broadcasting
@@ -595,6 +513,19 @@ where
     /// availability, and connection status for database, cache, and events.
     pub async fn pool_health(&self) -> crate::pool_health::PoolHealthSummary {
         let mut summary = crate::pool_health::PoolHealthSummary::new();
+        use crate::agents::{GetPoolHealth, HealthStatus};
+        use acton_reactive::prelude::ActorHandleInterface;
+        let samples = self.pool_agents.iter().map(|(&name, handle)| async move {
+            let status = handle
+                .ask_with_timeout(GetPoolHealth, std::time::Duration::from_secs(1))
+                .await
+                .map_or(HealthStatus::Unhealthy, |health| health.status);
+            (name.to_owned(), status)
+        });
+        summary.initialization = futures::future::join_all(samples)
+            .await
+            .into_iter()
+            .collect();
 
         #[cfg(feature = "database")]
         if let Some(pool) = self.db().await {
@@ -660,6 +591,47 @@ where
             }
         }
 
+        // Keep the pool metrics endpoint consistent with readiness. An
+        // absent required connection is unhealthy even before a driver
+        // exists. An unavailable optional connection reports degradation.
+        #[cfg(any(
+            feature = "database",
+            feature = "mssql",
+            feature = "turso",
+            feature = "surrealdb",
+            feature = "cache",
+            feature = "events",
+            feature = "clickhouse"
+        ))]
+        macro_rules! missing {
+            ($config:ident, $pool:ident, $name:literal) => {
+                if let Some(config) = &self.config.$config {
+                    if summary.$pool.is_none() {
+                        let phase = summary
+                            .initialization
+                            .entry($name.to_owned())
+                            .or_insert(HealthStatus::Unhealthy);
+                        if config.optional {
+                            *phase = HealthStatus::Degraded;
+                        }
+                    }
+                }
+            };
+        }
+        #[cfg(feature = "database")]
+        missing!(database, database, "database");
+        #[cfg(feature = "mssql")]
+        missing!(database, mssql, "mssql");
+        #[cfg(feature = "turso")]
+        missing!(turso, turso, "turso");
+        #[cfg(feature = "surrealdb")]
+        missing!(surrealdb, surrealdb, "surrealdb");
+        #[cfg(feature = "cache")]
+        missing!(redis, redis, "cache");
+        #[cfg(feature = "events")]
+        missing!(nats, nats, "events");
+        #[cfg(feature = "clickhouse")]
+        missing!(clickhouse, clickhouse, "clickhouse");
         summary.healthy = summary.is_healthy();
         summary
     }
@@ -761,13 +733,10 @@ where
         self
     }
 
-    /// Build the AppState, initializing connection pools as needed
-    ///
-    /// This will:
-    /// - Use provided config or load `Config::default()` if not set
-    /// - Initialize tracing with sensible defaults (unless disabled or already initialized)
-    /// - Set up database, cache, and event connections based on config
-    /// - Skip pool initialization if corresponding agents are provided
+    /// Build state and start the configured pools. Supplied clients are
+    /// reused and remain caller-owned. Eager connections are awaited together.
+    /// Clones retain standalone actors until the last state drops. Passing
+    /// the sole state to a service transfers ownership to that service.
     pub async fn build(self) -> Result<AppState<T>> {
         // Initialize tracing if enabled and not already set up
         // Uses shared Once guard in observability module to prevent conflicts
@@ -775,225 +744,50 @@ where
             crate::observability::init_basic_tracing();
         }
 
-        // Use provided config or default
-        let config = self.config.unwrap_or_default();
-
-        // Initialize pool storage
+        let mut state = AppState::new(self.config.unwrap_or_default());
+        #[cfg(feature = "audit")]
+        {
+            state.audit_storage = self.audit_storage;
+        }
         #[cfg(feature = "database")]
-        let db_pool = if let Some(pool) = self.db_pool {
-            // Pool was provided explicitly
-            Arc::new(RwLock::new(Some(pool)))
-        } else if let Some(db_config) = &config.database {
-            if db_config.lazy_init {
-                // Lazy initialization: start with None and connect in background
-                let pool_lock = Arc::new(RwLock::new(None));
-                let pool_clone = pool_lock.clone();
-                let db_config_clone = db_config.clone();
-
-                tokio::spawn(async move {
-                    tracing::info!("Initiating lazy database connection...");
-                    match crate::database::create_pool(&db_config_clone).await {
-                        Ok(pool) => {
-                            *pool_clone.write().await = Some(pool);
-                            tracing::info!("Lazy database connection established successfully");
-                        }
-                        Err(e) => {
-                            if db_config_clone.optional {
-                                tracing::warn!("Optional database connection failed: {}. Service will continue without database.", e);
-                            } else {
-                                tracing::error!(
-                                    "Required database connection failed: {}. Service is degraded.",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                });
-
-                pool_lock
-            } else {
-                // Eager initialization: connect now
-                match crate::database::create_pool(db_config).await {
-                    Ok(pool) => Arc::new(RwLock::new(Some(pool))),
-                    Err(e) => {
-                        if db_config.optional {
-                            tracing::warn!("Optional database connection failed: {}. Service starting without database.", e);
-                            Arc::new(RwLock::new(None))
-                        } else {
-                            // Non-optional, fail fast
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        } else {
-            // No database configuration
-            Arc::new(RwLock::new(None))
-        };
-
+        {
+            state.db_pool = PoolReader(Arc::new(RwLock::new(self.db_pool)));
+        }
         #[cfg(feature = "cache")]
-        let redis_pool = if let Some(pool) = self.redis_pool {
-            // Pool was provided explicitly
-            Arc::new(RwLock::new(Some(pool)))
-        } else if let Some(redis_config) = &config.redis {
-            if redis_config.lazy_init {
-                // Lazy initialization: start with None and connect in background
-                let pool_lock = Arc::new(RwLock::new(None));
-                let pool_clone = pool_lock.clone();
-                let redis_config_clone = redis_config.clone();
-
-                tokio::spawn(async move {
-                    tracing::info!("Initiating lazy Redis connection...");
-                    match crate::cache::create_pool(&redis_config_clone).await {
-                        Ok(pool) => {
-                            *pool_clone.write().await = Some(pool);
-                            tracing::info!("Lazy Redis connection established successfully");
-                        }
-                        Err(e) => {
-                            if redis_config_clone.optional {
-                                tracing::warn!("Optional Redis connection failed: {}. Service will continue without Redis.", e);
-                            } else {
-                                tracing::error!(
-                                    "Required Redis connection failed: {}. Service is degraded.",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                });
-
-                pool_lock
-            } else {
-                // Eager initialization: connect now
-                match crate::cache::create_pool(redis_config).await {
-                    Ok(pool) => Arc::new(RwLock::new(Some(pool))),
-                    Err(e) => {
-                        if redis_config.optional {
-                            tracing::warn!("Optional Redis connection failed: {}. Service starting without Redis.", e);
-                            Arc::new(RwLock::new(None))
-                        } else {
-                            // Non-optional, fail fast
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        } else {
-            // No Redis configuration
-            Arc::new(RwLock::new(None))
-        };
-
+        {
+            state.redis_pool = PoolReader(Arc::new(RwLock::new(self.redis_pool)));
+        }
         #[cfg(feature = "events")]
-        let nats_client = if let Some(client) = self.nats_client {
-            // Client was provided explicitly
-            Arc::new(RwLock::new(Some(client)))
-        } else if let Some(nats_config) = &config.nats {
-            if nats_config.lazy_init {
-                // Lazy initialization: start with None and connect in background
-                let client_lock = Arc::new(RwLock::new(None));
-                let client_clone = client_lock.clone();
-                let nats_config_clone = nats_config.clone();
+        {
+            state.nats_client = PoolReader(Arc::new(RwLock::new(self.nats_client)));
+        }
 
-                tokio::spawn(async move {
-                    tracing::info!("Initiating lazy NATS connection...");
-                    match crate::events::create_client(&nats_config_clone).await {
-                        Ok(client) => {
-                            *client_clone.write().await = Some(client);
-                            tracing::info!("Lazy NATS connection established successfully");
-                        }
-                        Err(e) => {
-                            if nats_config_clone.optional {
-                                tracing::warn!("Optional NATS connection failed: {}. Service will continue without NATS.", e);
-                            } else {
-                                tracing::error!(
-                                    "Required NATS connection failed: {}. Service is degraded.",
-                                    e
-                                );
-                            }
-                        }
-                    }
-                });
-
-                client_lock
-            } else {
-                // Eager initialization: connect now
-                match crate::events::create_client(nats_config).await {
-                    Ok(client) => Arc::new(RwLock::new(Some(client))),
-                    Err(e) => {
-                        if nats_config.optional {
-                            tracing::warn!("Optional NATS connection failed: {}. Service starting without NATS.", e);
-                            Arc::new(RwLock::new(None))
-                        } else {
-                            // Non-optional, fail fast
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-        } else {
-            // No NATS configuration
-            Arc::new(RwLock::new(None))
-        };
-
-        #[cfg(feature = "mssql")]
-        let mssql_pool = if let Some(database_config) = &config.database {
-            if database_config.lazy_init {
-                let storage = Arc::new(RwLock::new(None));
-                let target = storage.clone();
-                let database_config = database_config.clone();
-                tokio::spawn(async move {
-                    match crate::mssql::create_pool(&database_config).await {
-                        Ok(pool) => *target.write().await = Some(pool),
-                        Err(error) => tracing::error!(%error, "lazy SQL Server connection failed"),
-                    }
-                });
-                storage
-            } else {
-                match crate::mssql::create_pool(database_config).await {
-                    Ok(pool) => Arc::new(RwLock::new(Some(pool))),
-                    Err(error) if database_config.optional => {
-                        tracing::warn!(%error, "optional SQL Server connection failed");
-                        Arc::new(RwLock::new(None))
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        } else {
-            Arc::new(RwLock::new(None))
-        };
-
-        Ok(AppState {
-            config: Arc::new(config),
-            #[cfg(feature = "database")]
-            db_pool,
-            #[cfg(feature = "mssql")]
-            mssql_pool,
-            #[cfg(feature = "turso")]
-            turso_db: Arc::new(RwLock::new(None)), // Turso uses agents, not builder
-            #[cfg(feature = "surrealdb")]
-            surrealdb_client: Arc::new(RwLock::new(None)), // SurrealDB uses agents, not builder
-            #[cfg(feature = "clickhouse")]
-            clickhouse_client: Arc::new(RwLock::new(None)), // ClickHouse uses agents, not builder
-            #[cfg(feature = "cache")]
-            redis_pool,
-            #[cfg(feature = "events")]
-            nats_client,
-            #[cfg(feature = "audit")]
-            audit_logger: None,
-            #[cfg(feature = "audit")]
-            audit_storage: self.audit_storage,
-            #[cfg(feature = "audit")]
-            config_fingerprint: None,
-            #[cfg(feature = "accounts")]
-            account_service: None,
-            #[cfg(feature = "auth")]
-            key_manager: None,
-            token_revocation: None,
-            background_worker: None,
-            broker: None,
-            actor_extensions: crate::extensions::ActorExtensions::default(),
-            health_checks: crate::checks::HealthChecks::default(),
-        })
+        if state.has_pool_config() {
+            let system = crate::agents::ActorSystem::launch().await?;
+            #[cfg(any(
+                feature = "database",
+                feature = "mssql",
+                feature = "turso",
+                feature = "surrealdb",
+                feature = "cache",
+                feature = "events",
+                feature = "clickhouse"
+            ))]
+            let mut system = system;
+            #[cfg(any(
+                feature = "database",
+                feature = "mssql",
+                feature = "turso",
+                feature = "surrealdb",
+                feature = "cache",
+                feature = "events",
+                feature = "clickhouse"
+            ))]
+            state.start_pools(&mut system.runtime, false).await?;
+            state.set_broker(system.runtime.broker());
+            state.pool_owner = Some(Arc::new(system));
+        }
+        Ok(state)
     }
 }
 
@@ -1063,7 +857,7 @@ mod tests {
                 .with_database("test");
             let storage = std::sync::Arc::new(tokio::sync::RwLock::new(Some(client)));
 
-            state.set_clickhouse_client_storage(storage.clone());
+            state.clickhouse_client = PoolReader(storage);
 
             // Now the accessor should return the client
             let result = state.clickhouse().await;
@@ -1078,7 +872,7 @@ mod tests {
             let mut state = AppState::<()>::default();
             let client = clickhouse::Client::default().with_url("http://localhost:8123");
             let storage = std::sync::Arc::new(tokio::sync::RwLock::new(Some(client)));
-            state.set_clickhouse_client_storage(storage);
+            state.clickhouse_client = PoolReader(storage);
 
             // Clone and verify both see the same data
             let cloned = state.clone();

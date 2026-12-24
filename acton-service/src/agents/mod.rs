@@ -28,6 +28,8 @@ mod messages;
     feature = "clickhouse"
 ))]
 pub(crate) mod pool;
+mod system;
+pub(crate) use system::ActorSystem;
 
 pub(crate) use io_context::IoContext;
 
@@ -65,22 +67,18 @@ pub use messages::{
 // Internal exports - pool agents and shared storage for ServiceBuilder
 // ============================================================================
 
-#[cfg(feature = "database")]
+#[cfg(all(feature = "audit", feature = "database"))]
 pub(crate) type SharedDbPool = std::sync::Arc<tokio::sync::RwLock<Option<sqlx::PgPool>>>;
-#[cfg(feature = "mssql")]
+#[cfg(all(feature = "audit", feature = "mssql"))]
 pub(crate) type SharedMssqlPool =
     std::sync::Arc<tokio::sync::RwLock<Option<crate::mssql::MssqlPool>>>;
-#[cfg(feature = "turso")]
+#[cfg(all(feature = "audit", feature = "turso"))]
 pub(crate) type SharedTursoDb =
     std::sync::Arc<tokio::sync::RwLock<Option<std::sync::Arc<libsql::Database>>>>;
-#[cfg(feature = "surrealdb")]
+#[cfg(all(feature = "audit", feature = "surrealdb"))]
 pub(crate) type SharedSurrealDb = std::sync::Arc<
     tokio::sync::RwLock<Option<std::sync::Arc<crate::surrealdb_backend::SurrealClient>>>,
 >;
-#[cfg(feature = "clickhouse")]
+#[cfg(all(feature = "audit", feature = "clickhouse"))]
 pub(crate) type SharedClickHouseClient =
     std::sync::Arc<tokio::sync::RwLock<Option<clickhouse::Client>>>;
-#[cfg(feature = "cache")]
-pub(crate) type SharedRedisPool = std::sync::Arc<tokio::sync::RwLock<Option<deadpool_redis::Pool>>>;
-#[cfg(feature = "events")]
-pub(crate) type SharedNatsClient = std::sync::Arc<tokio::sync::RwLock<Option<async_nats::Client>>>;

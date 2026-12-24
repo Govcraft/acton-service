@@ -562,3 +562,69 @@ async fn turso_archives_and_deletes_exact_batches_across_the_page_boundary() {
     store.append(&retained).await.unwrap();
     assert!(conn.execute("DELETE FROM audit_events", ()).await.is_err());
 }
+
+async fn service_with_storage(storage: Arc<TestStorage>) -> crate::service_builder::ActonService {
+    let mut config = crate::config::Config::<()> {
+        audit: Some(AuditConfig {
+            audit_config_events: false,
+            ..test_config()
+        }),
+        ..Default::default()
+    };
+    config.service.port = 0;
+    config.service.bind = [127, 0, 0, 1].into();
+    let state = crate::state::AppState::builder()
+        .without_tracing()
+        .config(config)
+        .audit_storage(storage)
+        .build()
+        .await
+        .unwrap();
+    crate::service_builder::ServiceBuilder::new()
+        .with_state(state)
+        .with_shutdown(async {})
+        .try_build()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_shutdown_waits_for_supplied_audit_storage_and_closes_admission() {
+    let storage = Arc::new(TestStorage {
+        append: Some(Gate::default()),
+        ..Default::default()
+    });
+    let service = service_with_storage(storage.clone()).await;
+    let logger = service.state().audit_logger().unwrap().clone();
+    logger.try_log(event("first")).unwrap();
+    let gate = storage.append.as_ref().unwrap();
+    gate.wait().await;
+    logger.try_log(event("second")).unwrap();
+    let mut serving = Box::pin(service.serve());
+    assert!(futures::poll!(&mut serving).is_pending());
+    gate.release.notify_one();
+    timeout(LIMIT, serving).await.unwrap().unwrap();
+    assert_eq!(storage.sequences(), vec![1, 2]);
+    assert!(logger.try_log(event("after-stop")).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_shutdown_propagates_persistence_errors() {
+    let storage = Arc::new(TestStorage {
+        fail_next_append: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let service = service_with_storage(storage).await;
+    service
+        .state()
+        .audit_logger()
+        .unwrap()
+        .try_log(event("failed"))
+        .unwrap();
+    let error = timeout(LIMIT, service.serve()).await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("simulated storage write failure"),
+        "{error}"
+    );
+}

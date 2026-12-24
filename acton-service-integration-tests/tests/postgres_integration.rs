@@ -48,11 +48,59 @@ fn server_identity() -> ServerIdentity {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_audit_over_verified_tls() {
     tokio::time::timeout(Duration::from_secs(120), postgres_fixture())
         .await
         .expect("PostgreSQL integration completes within 120 seconds");
+}
+
+async fn audit_uses_supplied_pool(pool: &sqlx::PgPool) {
+    use acton_service::{
+        audit::AuditConfig, config::Config, service_builder::ServiceBuilder, state::AppState,
+    };
+    let mut config = Config::<()> {
+        audit: Some(AuditConfig {
+            enabled: true,
+            audit_config_events: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    config.service.bind = [127, 0, 0, 1].into();
+    config.service.port = 0;
+    let event = AuditEvent::new(
+        AuditEventKind::HttpRequest,
+        AuditSeverity::Informational,
+        config.service.name.clone(),
+    );
+    let state = AppState::builder()
+        .without_tracing()
+        .config(config)
+        .db_pool(pool.clone())
+        .build()
+        .await
+        .expect("state with caller-owned pool");
+    let service = ServiceBuilder::new()
+        .with_state(state)
+        .with_shutdown(async {})
+        .try_build()
+        .expect("service with caller-owned pool");
+    assert!(service.state().audit_storage().is_some());
+    service
+        .state()
+        .audit_logger()
+        .expect("audit agent")
+        .try_log(event.clone())
+        .expect("admit audit event");
+    service.serve().await.expect("drain accepted writes");
+    assert!(!pool.is_closed(), "the caller owns the pool");
+    let stored = PgAuditStorage::new(pool.clone())
+        .latest()
+        .await
+        .expect("read persisted head")
+        .expect("audit agent persisted an event");
+    assert_eq!(stored.id, event.id);
 }
 
 async fn postgres_fixture() {
@@ -141,6 +189,7 @@ async fn postgres_fixture() {
         .initialize()
         .await
         .expect("initialize shadow protections");
+    audit_uses_supplied_pool(&pool).await;
     sqlx::query("SET search_path TO public")
         .execute(&pool)
         .await
