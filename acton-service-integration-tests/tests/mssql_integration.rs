@@ -27,7 +27,7 @@ use acton_service::{
 use chrono::{Duration, Utc};
 use testcontainers_modules::{
     mssql_server::MssqlServer,
-    testcontainers::{runners::AsyncRunner, ImageExt},
+    testcontainers::{core::logs::LogFrame, runners::AsyncRunner, ContainerRequest, ImageExt},
 };
 
 #[tokio::test]
@@ -38,12 +38,37 @@ async fn mssql_backends_initialize_and_accounts_round_trip() {
         .expect("SQL Server integration completes within five minutes");
 }
 
+fn sql_server_request(docker_host: Option<&str>) -> ContainerRequest<MssqlServer> {
+    let server = MssqlServer::default().with_accept_eula();
+    // Rootless Podman needs group 0 to write CU14's root:root 0770 data
+    // directory. Let Docker use the image's own user and group settings.
+    if docker_host.is_some_and(|host| host.ends_with("/podman.sock")) {
+        server.with_user("mssql:0")
+    } else {
+        server.into()
+    }
+}
+
+#[test]
+fn sql_server_only_overrides_the_group_for_podman() {
+    for host in [
+        None,
+        Some("unix:///var/run/docker.sock"),
+        Some("tcp://docker:2376"),
+    ] {
+        assert_eq!(sql_server_request(host).user(), None);
+    }
+    let podman = sql_server_request(Some("unix:///run/user/1000/podman/podman.sock"));
+    assert_eq!(podman.user(), Some("mssql:0"));
+}
+
 async fn mssql_fixture() {
-    let container = MssqlServer::default()
-        .with_accept_eula()
-        // CU14 stores its data in root:root mode 0770. Keep the non-root
-        // SQL user and set its group explicitly for rootless Podman.
-        .with_user("mssql:0")
+    let container = sql_server_request(std::env::var("DOCKER_HOST").ok().as_deref())
+        .with_log_consumer(|frame: &LogFrame| {
+            if let LogFrame::StdErr(bytes) = frame {
+                eprint!("{}", String::from_utf8_lossy(bytes));
+            }
+        })
         .start()
         .await
         .expect("start SQL Server container");
