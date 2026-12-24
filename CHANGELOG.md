@@ -54,6 +54,8 @@ before deploying, especially if you use automatic key rotation or audit retentio
 - The service owns its actor executor and supervises extensions independently.
   Startup waits for extension subscriptions. Failed startup, failed bind,
   cancellation and dropped services also stop their actors.
+- TLS clients, servers and certificate verifiers use the installed Rustls
+  provider explicitly, preserving an application's existing provider selection.
 - Pool agents publish connected clients, report connecting or failed states,
   and cancel pending connections on shutdown. Supplied state retains its clients.
 - Audit startup awaits the selected pool's readiness reply. An injected
@@ -67,7 +69,7 @@ before deploying, especially if you use automatic key rotation or audit retentio
 
 ### Security
 
-- `rustls` floor raised to 0.23.46 for RUSTSEC-2026-0346, -0347, -0348 and
+- `rustls` floor raised to 0.23.47 for RUSTSEC-2026-0346, -0347, -0348 and
   -0349, and `webpki-roots` to 1.0.12 for RUSTSEC-2026-0381. The lockfile also
   moves `rustls-webpki` to 0.103.16+ (RUSTSEC-2026-0382), `quinn-proto` and
   `quinn-udp` (RUSTSEC-2026-0338 to -0342, -0523, -0524, -0538), `ctutils`

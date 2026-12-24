@@ -680,7 +680,7 @@ acton-service = { version = "0.48", features = ["grpc", "database", "cache"] }
 | Feature | Description |
 |---|---|
 | `crypto-aws-lc-rs` | aws-lc-rs rustls provider (default, FIPS 140-3 capable) |
-| `crypto-ring` | ring rustls provider (no C toolchain requirement) |
+| `crypto-ring` | ring rustls provider (opt-in) |
 
 Or use `full` to enable everything (with PostgreSQL as the database backend):
 
@@ -698,8 +698,9 @@ crypto provider. `aws-lc-rs` is FIPS 140-3 capable (via its `fips` feature),
 aligned with rustls 0.23+, tonic 0.14+, and sqlx 0.8+, and faster than `ring`
 on server hardware.
 
-To use `ring` instead — for example, in environments without a C toolchain
-that `aws-lc-rs` requires at build time:
+Use `crypto-ring` if your target requires ring. Rustls
+[deprecated its ring constructor in 0.23.48](https://github.com/rustls/rustls/releases/tag/v/0.23.48).
+The workspace tests this option with Rustls 0.23.47.
 
 ```toml
 [dependencies]
@@ -710,9 +711,9 @@ acton-service = { version = "0.48", default-features = false, features = [
 ] }
 ```
 
-Exactly one of `crypto-aws-lc-rs` (default) or `crypto-ring` must be enabled;
-the build fails with a `compile_error!` otherwise. The chosen provider is
-installed automatically when the TLS listener starts. Binaries that drive
+Enable exactly one of `crypto-aws-lc-rs` (default) or `crypto-ring`. The TLS
+listener installs the chosen provider unless the application has already
+installed one. Binaries that drive
 `reqwest`, `sqlx`, or `tonic` TLS clients without using the framework's TLS
 listener should call `acton_service::crypto::ensure_default_crypto_provider()`
 once from `main`.

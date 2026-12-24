@@ -41,7 +41,7 @@ ignore = [
     # distrusted intermediates accepted (0382), unauthenticated ServerHello
     # downgrading later connections to classical key exchange (0346), and
     # client session secrets in `Debug` output (0349). The 0.23 line used by
-    # acton-service is upgraded to the patched 0.23.46. The 0.22 line remains
+    # acton-service uses a patched release (0.23.46 or newer). The 0.22 line remains
     # only through optional libsql 0.9.30 -> hyper-rustls 0.25, and libsql
     # 0.10.0 (latest) still pins hyper-rustls 0.25. These affect the Turso
     # client connection only; acton-service never formats libsql's session
