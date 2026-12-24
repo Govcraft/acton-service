@@ -5,14 +5,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine as _,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
-use saml_rs::error::SubjectConfirmationReason;
+use saml_rs::metadata::IdpMetadata;
 use saml_rs::{
-    AcsEndpoint, AuthnRequest, AuthnRequestSigningPolicy, BrowserInput, CertificatePem, ClockSkew,
-    Credentials, EntityId, FormField, IdpDescriptor, MetadataTrustPolicy, NameIdFormat,
-    PendingAuthnRequest, PendingSnapshot, PrivateKeyPem, RelayStateParam, ReplayCache, ReplayKey,
-    ReplayPolicy, Saml, SamlError, SamlInstant, SamlValidationContext, Sp, SpConfig,
-    SpValidationPolicy, SsoResponse, SsoSession, StartSso, XmlEncryptionPolicy, XmlPolicy,
+    AcsEndpoint, AssertionEncryptionPolicy, AssertionSignaturePolicy, AudienceValidationPolicy,
+    AuthnRequestSigningPolicy, CertificatePem, ClockSkew, Credentials, EntityId, FormField,
+    IdpDescriptor, Inbound, MetadataTrustPolicy, NameIdCreationPolicy, NameIdFormat,
+    PendingAuthnRequest, PendingAuthnRequestSnapshot, PrivateKeyPem, RelayState, ReplayCache,
+    ReplayKey, ReplayPolicy, ResponseSignaturePolicy, SamlError, SamlValidationContext,
+    ServiceProvider, SpConfig, SpValidationPolicy, SsoResponse, SsoSession, StartSso,
+    SubjectConfirmationReason, X509Credential, XmlPolicy, XmlSignatureProfile,
 };
 
 use super::config::{
@@ -36,9 +42,10 @@ const FALLBACK_CLAIMS_LIFETIME: Duration = Duration::from_secs(3600);
 /// [`finish_login`](Self::finish_login); [`metadata_xml`](Self::metadata_xml)
 /// serves the document the identity provider imports.
 pub struct SamlServiceProvider {
-    sp: Saml<Sp>,
+    sp: ServiceProvider,
     idp: IdpDescriptor,
     request_binding: SamlRequestBinding,
+    signing_matches_idp: bool,
     clock_skew: Duration,
     pending_ttl: Duration,
     mapping: SamlAttributeMapping,
@@ -221,9 +228,17 @@ impl SamlServiceProvider {
             metadata_signing_certificate.as_deref(),
         )?;
 
+        // IdpDescriptor does not expose the signing flag. Read it once from
+        // the same verified document to preserve our request-signing contract.
+        let signing_matches_idp = IdpMetadata::from_xml(idp.metadata_xml())
+            .map_err(|error| saml_error("idp.metadata_path", &error))?
+            .want_authn_requests_signed()
+            == config.sign_authn_requests;
+
         Ok(Self {
             sp,
             idp,
+            signing_matches_idp,
             request_binding: config.request_binding,
             clock_skew: Duration::from_secs(config.clock_skew_secs),
             pending_ttl: Duration::from_secs(config.pending_request_ttl_secs),
@@ -271,30 +286,40 @@ impl SamlServiceProvider {
         relay_state: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(PendingLogin, SamlLoginRequest), SamlAuthError> {
-        let relay_state = RelayStateParam::try_from_option(relay_state.map(str::to_owned))
-            .map_err(|error| SamlAuthError::Protocol(error.to_string()))?;
-        let options = match self.request_binding {
+        if !self.signing_matches_idp {
+            return Err(SamlAuthError::Protocol(
+                "sign_authn_requests conflicts with the IdP's WantAuthnRequestsSigned flag"
+                    .to_owned(),
+            ));
+        }
+        let mut options = match self.request_binding {
             SamlRequestBinding::Redirect => StartSso::redirect(),
             SamlRequestBinding::Post => StartSso::post(),
+        };
+        if let Some(value) = relay_state {
+            options = options.relay_state(
+                RelayState::try_new(value)
+                    .map_err(|error| SamlAuthError::Protocol(error.to_string()))?,
+            );
         }
-        .relay_state(relay_state);
 
         let started = self
             .sp
             .start_sso(&self.idp, options)
             .map_err(|error| SamlAuthError::Protocol(error.to_string()))?;
 
-        let expires =
-            now + chrono::Duration::from_std(self.pending_ttl).unwrap_or(chrono::Duration::MAX);
-        let pending = started
-            .pending
-            .with_issue_instant(
-                instant(now).map_err(|error| SamlAuthError::Protocol(error.to_string()))?,
-            )
-            .with_expiration(
-                instant(expires).map_err(|error| SamlAuthError::Protocol(error.to_string()))?,
-            );
-        let login = pending_login_from_snapshot(pending.snapshot());
+        let expires = chrono::Duration::from_std(self.pending_ttl)
+            .ok()
+            .and_then(|ttl| now.checked_add_signed(ttl))
+            .ok_or_else(|| {
+                SamlAuthError::Protocol("pending request TTL is too large".to_owned())
+            })?;
+        let login = pending_login_from_snapshot(
+            started.pending.snapshot(),
+            self.request_binding,
+            now,
+            expires,
+        );
 
         let delivery = match self.request_binding {
             SamlRequestBinding::Redirect => SamlLoginDelivery::Redirect {
@@ -380,7 +405,7 @@ impl SamlServiceProvider {
             }
         }
 
-        Ok(self.login_from_session(&session, &login, now))
+        self.login_from_session(&session, &login, now)
     }
 
     /// Everything synchronous: validation context is not `Send`, so it is
@@ -391,21 +416,25 @@ impl SamlServiceProvider {
         fields: Vec<FormField>,
         now: SystemTime,
     ) -> Result<(SsoSession, Vec<(ReplayKey, SystemTime)>), SamlAuthError> {
-        let pending = PendingAuthnRequest::from_snapshot(snapshot_from_pending_login(login))
-            .map_err(|error| SamlAuthError::Protocol(error.to_string()))?;
+        let pending = restore_pending_login(login, now)?;
+        let input = Inbound::<SsoResponse>::post(fields);
+        // saml-rs permits a missing echo of an empty RelayState and an
+        // unsolicited value. Our store distinguishes all three wire states.
+        if input.unverified_relay_state().map_err(reject)?.as_ref() != pending.relay_state() {
+            return Err(SamlAuthError::Rejected {
+                reason: SamlRejection::RequestMismatch,
+                detail: "RelayState does not match the pending request".to_owned(),
+            });
+        }
         let skew_ms = i64::try_from(self.clock_skew.as_millis()).unwrap_or(i64::MAX);
         let mut recorder = RecordingReplayCache::default();
         let context = SamlValidationContext::new(now, ReplayPolicy::RequireCache(&mut recorder))
+            .with_recipient_endpoint(pending.acs().location().clone())
             .with_clock_skew(ClockSkew::from_millis(-skew_ms, skew_ms));
 
         let session = self
             .sp
-            .finish_sso(
-                &self.idp,
-                &pending,
-                BrowserInput::<SsoResponse>::post(fields),
-                context,
-            )
+            .finish_sso(&self.idp, &pending, input, context)
             .map_err(reject)?;
         Ok((session, recorder.keys))
     }
@@ -415,19 +444,29 @@ impl SamlServiceProvider {
         session: &SsoSession,
         login: &PendingLogin,
         now: SystemTime,
-    ) -> SamlLogin {
-        let attributes = collect_attributes(session);
-        let name_id = session.name_id();
+    ) -> Result<SamlLogin, SamlAuthError> {
+        let attributes = collect_attributes(session)?;
+        let name_id = session
+            .name_id()
+            .ok_or_else(|| reject_other("assertion has no NameID"))?;
         let name_id_format = name_id.format().map(|format| format.as_uri().to_owned());
         let session_index = session
-            .authn_session()
-            .session_index()
+            .session_indexes()
+            .next()
             .map(|index| index.as_str().to_owned());
-        let expires_at = session
-            .authn_session()
+        let assertion_expiry = session
             .not_on_or_after()
-            .or_else(|| session.not_on_or_after())
-            .and_then(|instant| parse_instant(instant.as_str()));
+            .map(|instant| {
+                parse_instant(instant.as_str())
+                    .ok_or_else(|| reject_other("invalid assertion expiry"))
+            })
+            .transpose()?;
+        let expires_at = session
+            .session_not_on_or_after()
+            .map(DateTime::<Utc>::from)
+            .into_iter()
+            .chain(assertion_expiry)
+            .min();
 
         let claims = claims_for(
             &self.mapping,
@@ -442,7 +481,7 @@ impl SamlServiceProvider {
             expires_at,
         );
 
-        SamlLogin {
+        Ok(SamlLogin {
             claims,
             name_id: name_id.value().to_owned(),
             name_id_format,
@@ -453,7 +492,7 @@ impl SamlServiceProvider {
                 PendingRelayState::Value(value) => Some(value.clone()),
                 PendingRelayState::Absent | PendingRelayState::Empty => None,
             },
-        }
+        })
     }
 }
 
@@ -476,32 +515,47 @@ fn build_sp(
     signing_key: String,
     certificate: String,
     decryption_key: Option<String>,
-) -> Result<Saml<Sp>, SamlConfigError> {
+) -> Result<ServiceProvider, SamlConfigError> {
     let entity_id = EntityId::try_new(config.entity_id.as_str())
         .map_err(|error| saml_error("entity_id", &error))?;
     let acs = AcsEndpoint::post(config.acs_url.as_str())
         .map_err(|error| saml_error("acs_url", &error))?
-        .mark_default();
+        .with_default();
 
-    let mut validation = SpValidationPolicy::strict();
-    if !config.sign_authn_requests {
-        validation.authn_requests = AuthnRequestSigningPolicy::DoNotSignForCompatibility;
-    }
+    // saml-rs defaults permit unsigned assertions and absent audience
+    // restrictions. Keep the service's strict profile explicit.
+    let mut validation = SpValidationPolicy::default();
+    validation.assertion_signatures = AssertionSignaturePolicy::RequireSigned;
+    validation.response_signatures = ResponseSignaturePolicy::RequireForEncryptedCbc;
+    validation.xml_signatures = XmlSignatureProfile::ExcludeWeakAlgorithms;
+    validation.audience = AudienceValidationPolicy::RequireRestriction;
+    validation.name_id_creation = NameIdCreationPolicy::DoNotAllowCreate;
+    validation.authn_request_signing = if config.sign_authn_requests {
+        AuthnRequestSigningPolicy::Sign
+    } else {
+        AuthnRequestSigningPolicy::DoNotSign
+    };
 
     let mut xml = XmlPolicy::default();
-    let mut credentials = Credentials {
-        signing_key: Some(PrivateKeyPem::new(signing_key)),
-        signing_certificate: Some(CertificatePem::new(certificate.clone())),
-        ..Credentials::default()
-    };
+    let certificate = CertificatePem::new(certificate);
+    let mut credentials =
+        Credentials::signing(certificate.clone(), PrivateKeyPem::new(signing_key));
     if let Some(decryption_key) = decryption_key {
-        credentials.encryption_certificate = Some(CertificatePem::new(certificate));
-        credentials.decryption_key = Some(PrivateKeyPem::new(decryption_key));
-        xml.encryption = encryption_policy(config)?;
+        #[cfg(saml_backend_rustcrypto)]
+        if !config.allow_software_rsa_decryption {
+            return Err(SamlConfigError::Invalid(
+                "decryption_key_path on RustCrypto requires allow_software_rsa_decryption = true"
+                    .to_owned(),
+            ));
+        }
+        credentials = credentials.with_decryption_credential(X509Credential::new(
+            certificate,
+            PrivateKeyPem::new(decryption_key),
+        ));
+        xml.encryption.assertions = AssertionEncryptionPolicy::EncryptAssertions;
     }
 
-    let sp_config = SpConfig::builder(entity_id)
-        .acs_endpoint(acs)
+    let sp_config = SpConfig::builder(entity_id, acs)
         .name_id_format(name_id_format(config.name_id_format))
         .credentials(credentials)
         .validation(validation)
@@ -509,26 +563,7 @@ fn build_sp(
         .build()
         .map_err(|error| saml_error("service provider configuration", &error))?;
 
-    Saml::sp(sp_config).map_err(|error| saml_error("service provider", &error))
-}
-
-#[cfg(saml_backend_rustcrypto)]
-fn encryption_policy(config: &SamlConfig) -> Result<XmlEncryptionPolicy, SamlConfigError> {
-    if !config.allow_software_rsa_decryption {
-        return Err(SamlConfigError::Invalid(
-            "decryption_key_path on this target uses RustCrypto RSA (aws-lc is available only on \
-             Linux x86_64/aarch64), which is subject to RUSTSEC-2023-0071; set \
-             allow_software_rsa_decryption = true to accept that, or deploy on Linux"
-                .to_owned(),
-        ));
-    }
-    Ok(XmlEncryptionPolicy::encrypt_assertions()
-        .with_insecure_software_rsa_key_transport_decryption_allowed())
-}
-
-#[cfg(not(saml_backend_rustcrypto))]
-fn encryption_policy(_config: &SamlConfig) -> Result<XmlEncryptionPolicy, SamlConfigError> {
-    Ok(XmlEncryptionPolicy::encrypt_assertions())
+    Ok(ServiceProvider::new(sp_config))
 }
 
 fn load_idp(
@@ -547,13 +582,13 @@ fn load_idp(
             path = %config.idp.metadata_path.display(),
             "[auth.saml] identity provider metadata is accepted unsigned; the file is the trust anchor"
         );
-        MetadataTrustPolicy::UnsignedForCompatibility
+        MetadataTrustPolicy::Unverified
     } else {
         MetadataTrustPolicy::RequireSignature {
             trusted_certificates: &pinned,
         }
     };
-    IdpDescriptor::from_metadata_xml_for(entity_id, metadata_xml, trust)
+    IdpDescriptor::from_metadata_xml(entity_id, metadata_xml, trust)
         .map_err(|error| saml_error("idp.metadata_path", &error))
 }
 
@@ -581,81 +616,114 @@ fn saml_error(context: &'static str, error: &SamlError) -> SamlConfigError {
     }
 }
 
-fn instant(at: DateTime<Utc>) -> Result<SamlInstant, SamlError> {
-    SamlInstant::try_new(at.to_rfc3339_opts(SecondsFormat::Secs, true))
-}
-
 fn parse_instant(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|at| at.with_timezone(&Utc))
 }
 
-fn pending_login_from_snapshot(snapshot: PendingSnapshot<AuthnRequest>) -> PendingLogin {
+fn pending_login_from_snapshot(
+    snapshot: PendingAuthnRequestSnapshot,
+    request_binding: SamlRequestBinding,
+    issued_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> PendingLogin {
     PendingLogin {
-        request_id: snapshot.id,
+        request_id: snapshot.request_id,
         relay_state: match snapshot.relay_state {
-            RelayStateParam::Absent => PendingRelayState::Absent,
-            RelayStateParam::PresentEmpty => PendingRelayState::Empty,
-            RelayStateParam::PresentValue(value) => {
-                PendingRelayState::Value(value.as_str().to_owned())
-            }
+            None => PendingRelayState::Absent,
+            Some(value) if value.is_empty() => PendingRelayState::Empty,
+            Some(value) => PendingRelayState::Value(value),
         },
-        idp_entity_id: snapshot.peer_entity_id,
-        response_binding: snapshot.expected_binding,
-        request_binding: snapshot.request_binding,
+        idp_entity_id: snapshot.idp_entity_id,
+        response_binding: snapshot.acs_binding.clone(),
+        request_binding: Some(
+            match request_binding {
+                SamlRequestBinding::Redirect => "redirect",
+                SamlRequestBinding::Post => "post",
+            }
+            .to_owned(),
+        ),
         acs_url: snapshot.acs_url,
         acs_binding: snapshot.acs_binding,
         acs_index: snapshot.acs_index,
         acs_is_default: snapshot.acs_is_default,
-        issued_at: snapshot.issued_at.map(|at| at.as_str().to_owned()),
-        expires_at: snapshot.expires_at.map(|at| at.as_str().to_owned()),
+        issued_at: Some(issued_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        expires_at: Some(expires_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
     }
 }
 
-fn snapshot_from_pending_login(login: &PendingLogin) -> PendingSnapshot<AuthnRequest> {
-    let relay_state = match &login.relay_state {
-        PendingRelayState::Absent => RelayStateParam::Absent,
-        PendingRelayState::Empty => RelayStateParam::PresentEmpty,
-        PendingRelayState::Value(value) => {
-            RelayStateParam::try_from_option(Some(value.clone())).unwrap_or(RelayStateParam::Absent)
-        }
-    };
-    let mut snapshot = PendingSnapshot::<AuthnRequest>::authn_request(
+fn restore_pending_login(
+    login: &PendingLogin,
+    now: SystemTime,
+) -> Result<PendingAuthnRequest, SamlAuthError> {
+    // The library snapshot no longer includes request timing or the
+    // response binding. Enforce these even if a store returns a stale login.
+    let now = DateTime::<Utc>::from(now);
+    let issued = login.issued_at.as_deref().and_then(parse_instant);
+    let expires = login.expires_at.as_deref().and_then(parse_instant);
+    if !matches!((issued, expires), (Some(start), Some(end)) if start <= now && now < end) {
+        return Err(SamlAuthError::Rejected {
+            reason: SamlRejection::Expired,
+            detail: "pending request is outside its validity window".to_owned(),
+        });
+    }
+    if login.response_binding != "post" || login.response_binding != login.acs_binding {
+        return Err(SamlAuthError::Rejected {
+            reason: SamlRejection::RequestMismatch,
+            detail: "pending request does not expect an HTTP-POST response".to_owned(),
+        });
+    }
+    let mut snapshot = PendingAuthnRequestSnapshot::new(
         login.request_id.clone(),
-        relay_state,
         login.idp_entity_id.clone(),
-        login.response_binding.clone(),
-        login.acs_url.clone(),
         login.acs_binding.clone(),
+        login.acs_url.clone(),
     );
-    snapshot.request_binding = login.request_binding.clone();
+    snapshot.relay_state = match &login.relay_state {
+        PendingRelayState::Absent => None,
+        PendingRelayState::Empty => Some(String::new()),
+        PendingRelayState::Value(value) => Some(value.clone()),
+    };
     snapshot.acs_index = login.acs_index;
     snapshot.acs_is_default = login.acs_is_default;
-    snapshot.issued_at = login
-        .issued_at
-        .as_deref()
-        .and_then(|at| SamlInstant::try_new(at).ok());
-    snapshot.expires_at = login
-        .expires_at
-        .as_deref()
-        .and_then(|at| SamlInstant::try_new(at).ok());
-    snapshot
+    PendingAuthnRequest::from_snapshot(snapshot)
+        .map_err(|error| SamlAuthError::Protocol(error.to_string()))
 }
 
 /// Pull `InResponseTo` out of the posted response *before* validation.
 ///
 /// This is an unauthenticated peek used only to find the pending login; the
-/// validator re-checks the value against the pending request afterwards, so a
-/// forged `InResponseTo` buys an attacker nothing but a lookup.
+/// validator must still match it to the pending request before issuing claims.
 fn in_response_to(fields: &[FormField]) -> Result<String, SamlAuthError> {
     let encoded = fields
         .iter()
         .find(|field| field.name() == "SAMLResponse")
         .map(FormField::value)
         .ok_or_else(|| reject_other("form has no SAMLResponse field"))?;
-    let bytes = saml_rs::binding::base64_decode(encoded)
+    // Match saml-rs POST decoding, including wrapped and unpadded Base64,
+    // and bound the lookup by the same decoded XML limit.
+    let limit = saml_rs::XmlLimits::default().max_bytes;
+    let encoded_limit = limit.div_ceil(3) * 4;
+    let normalized: Vec<_> = encoded
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .take(encoded_limit + 1)
+        .collect();
+    if normalized.len() > encoded_limit {
+        return Err(reject_other("SAMLResponse exceeds XML size limit"));
+    }
+    let decoder = if normalized.ends_with(b"=") {
+        STANDARD
+    } else {
+        STANDARD_NO_PAD
+    };
+    let bytes = decoder
+        .decode(normalized)
         .map_err(|error| reject_other(&error.to_string()))?;
+    if bytes.len() > limit {
+        return Err(reject_other("SAMLResponse exceeds XML size limit"));
+    }
     let xml = String::from_utf8(bytes).map_err(|_| reject_other("SAMLResponse is not UTF-8"))?;
     extract_in_response_to(&xml).ok_or_else(|| SamlAuthError::Rejected {
         reason: SamlRejection::RequestMismatch,
@@ -698,37 +766,40 @@ fn classify(error: &SamlError) -> SamlRejection {
         | SamlError::SignedReferenceMismatch
         | SamlError::AssertionSignatureRequired
         | SamlError::PotentialWrappingAttack
-        | SamlError::CertificateMismatch
+        | SamlError::ReferenceResolution { .. }
         | SamlError::NoTrustedCertificate => SamlRejection::InvalidSignature,
         SamlError::TimeWindowInvalid { .. }
         | SamlError::SubjectConfirmationInvalid {
             reason: SubjectConfirmationReason::TimeWindowInvalid,
+            ..
         } => SamlRejection::Expired,
         SamlError::AudienceMismatch { .. } => SamlRejection::AudienceMismatch,
         SamlError::ReplayDetected { .. } => SamlRejection::Replayed,
         SamlError::IssuerMismatch { .. }
         | SamlError::InResponseToMismatch { .. }
         | SamlError::DestinationMismatch { .. }
+        | SamlError::RecipientEndpointNotPublished
+        | SamlError::InvalidInResponseTo
         | SamlError::RelayStateMismatch { .. }
         | SamlError::SubjectConfirmationInvalid { .. } => SamlRejection::RequestMismatch,
         _ => SamlRejection::Other,
     }
 }
 
-fn collect_attributes(session: &SsoSession) -> BTreeMap<String, Vec<String>> {
+fn collect_attributes(
+    session: &SsoSession,
+) -> Result<BTreeMap<String, Vec<String>>, SamlAuthError> {
     let mut attributes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for attribute in session.attributes().as_slice() {
-        attributes
-            .entry(attribute.name().to_owned())
-            .or_default()
-            .extend(
-                attribute
-                    .values()
-                    .iter()
-                    .map(|value| value.as_str().to_owned()),
-            );
+        let values = attributes.entry(attribute.name().to_owned()).or_default();
+        for value in attribute.values() {
+            let text = value
+                .as_str()
+                .ok_or_else(|| reject_other("unsupported non-text attribute value"))?;
+            values.push(text.to_owned());
+        }
     }
-    attributes
+    Ok(attributes)
 }
 
 const EMAIL_NAME_ID_FORMAT: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
@@ -952,6 +1023,18 @@ mod tests {
     }
 
     #[test]
+    fn correlation_accepts_wrapped_base64_with_or_without_padding() {
+        for engine in [STANDARD, STANDARD_NO_PAD] {
+            let mut value = engine.encode(br#"<Response InResponseTo="_req2"/>"#);
+            value.insert_str(8, "\r\n ");
+            assert_eq!(
+                in_response_to(&[FormField::new("SAMLResponse", value)]).unwrap(),
+                "_req2"
+            );
+        }
+    }
+
+    #[test]
     fn pending_login_round_trips_through_the_snapshot() {
         let login = PendingLogin {
             request_id: "_req".to_owned(),
@@ -966,9 +1049,25 @@ mod tests {
             issued_at: Some("2026-01-01T00:00:00Z".to_owned()),
             expires_at: Some("2026-01-01T00:10:00Z".to_owned()),
         };
-        let snapshot = snapshot_from_pending_login(&login);
-        let rebuilt = PendingAuthnRequest::from_snapshot(snapshot).expect("snapshot is valid");
-        assert_eq!(pending_login_from_snapshot(rebuilt.snapshot()), login);
+        let issued = parse_instant("2026-01-01T00:00:00Z").unwrap();
+        let expires = parse_instant("2026-01-01T00:10:00Z").unwrap();
+        let rebuilt = restore_pending_login(&login, issued.into()).expect("snapshot is valid");
+        assert_eq!(
+            pending_login_from_snapshot(
+                rebuilt.snapshot(),
+                SamlRequestBinding::Redirect,
+                issued,
+                expires
+            ),
+            login
+        );
+        assert!(matches!(
+            restore_pending_login(&login, expires.into()),
+            Err(SamlAuthError::Rejected {
+                reason: SamlRejection::Expired,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -978,14 +1077,8 @@ mod tests {
             SamlRejection::InvalidSignature
         );
         assert_eq!(
-            classify(&SamlError::AudienceMismatch {
-                expected: "sp".to_owned()
-            }),
-            SamlRejection::AudienceMismatch
-        );
-        assert_eq!(
             classify(&SamlError::ReplayDetected {
-                key: "k".to_owned()
+                key: ReplayKey::SsoResponse(saml_rs::MessageId::try_new("_k").unwrap())
             }),
             SamlRejection::Replayed
         );

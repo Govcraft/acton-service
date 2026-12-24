@@ -49,13 +49,6 @@ ignore = [
     "RUSTSEC-2026-0346",
     "RUSTSEC-2026-0349",
     "RUSTSEC-2026-0382",
-    # crypto-bigint 0.5.5 timing variability. After the jsonwebtoken 12
-    # upgrade it is reached only via saml-rs 0.5 -> bergshamra 0.9 ->
-    # elliptic-curve 0.13, the RustCrypto SAML backend selected on non-Linux
-    # targets (Linux x86_64/aarch64 use aws-lc). The fix needs saml-rs 0.8,
-    # a breaking upgrade tracked in
-    # https://github.com/Govcraft/acton-service/issues/184
-    "RUSTSEC-2026-0387",
     # zip 3.0.0 extraction advisories. zip is a build dependency of
     # utoipa-swagger-ui 9.0.2 (latest 9.x), used only to unpack the pinned
     # Swagger UI archive at build time; it is not linked into binaries and

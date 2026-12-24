@@ -157,10 +157,10 @@ acton-tokio = "12"
 # RustCrypto provider everywhere else. `full` therefore keeps building on
 # Windows and macOS. `build.rs` mirrors the split as `saml_backend_rustcrypto`.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-saml-rs = { version = "0.5.3", default-features = false, features = ["crypto-aws-lc"], optional = true }
+saml-rs = { version = "0.11.0", default-features = false, features = ["crypto-aws-lc"], optional = true }
 
 [target.'cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
-saml-rs = { version = "0.5.3", default-features = false, features = ["crypto-rustcrypto"], optional = true }
+saml-rs = { version = "0.11.0", default-features = false, features = ["crypto-rustcrypto"], optional = true }
 
 [features]
 default = ["http", "observability", "crypto-aws-lc-rs"]

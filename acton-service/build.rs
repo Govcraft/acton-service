@@ -1,10 +1,9 @@
 fn main() {
     // Which XML-DSig backend the SAML service provider is compiled against.
     // The saml-rs target tables in Cargo.toml select aws-lc on Linux
-    // x86_64/aarch64 and RustCrypto everywhere else; RustCrypto's RSA
-    // key-transport decryption needs an explicit opt-in (RUSTSEC-2023-0071),
-    // so the code needs to know which one it got. Keep this predicate in step
-    // with those tables.
+    // x86_64/aarch64 and RustCrypto everywhere else. The service requires
+    // an explicit opt-in for RSA key transport on the RustCrypto backend.
+    // Keep this predicate in step with the target tables.
     println!("cargo::rustc-check-cfg=cfg(saml_backend_rustcrypto)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
