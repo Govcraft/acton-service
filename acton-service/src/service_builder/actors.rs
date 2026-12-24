@@ -8,7 +8,7 @@ use crate::{
 };
 use acton_reactive::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(super) fn start<T>(
     state: &mut AppState<T>,
@@ -90,10 +90,12 @@ where
                     .start()
                     .await;
                 system.producers.push(supervisor.clone().into());
-                let mut children = HashMap::new();
+                let (supervisor, children) = system
+                    .extensions
+                    .insert((supervisor, ActorExtensions::default()));
                 for (index, entry) in extensions.iter().enumerate() {
                     let (id, child) = entry
-                        .spawn(&supervisor, &system.runtime, index)
+                        .spawn(supervisor, &system.runtime, index)
                         .await
                         .map_err(|e| {
                             Error::Internal(format!(
@@ -103,7 +105,7 @@ where
                         })?;
                     children.insert(id, child);
                 }
-                state.set_actor_extensions(ActorExtensions::from(children));
+                state.set_actor_extensions(children.clone());
             }
 
             #[cfg(any(

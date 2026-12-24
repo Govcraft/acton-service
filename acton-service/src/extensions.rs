@@ -229,6 +229,25 @@ pub struct ActorExtensions {
 }
 
 impl ActorExtensions {
+    pub(crate) fn insert(&mut self, id: TypeId, child: SupervisedChild) {
+        Arc::make_mut(self.inner.get_or_insert_with(Default::default)).insert(id, child);
+    }
+
+    pub(crate) async fn retire(&self, supervisor: &SupervisorHandle) -> crate::error::Result<()> {
+        if let Some(children) = &self.inner {
+            // A stable ERN also retires a child between incarnations.
+            let stops = children
+                .values()
+                .map(|child| supervisor.unsupervise(child.ern()));
+            for result in futures::future::join_all(stops).await {
+                result.map_err(|e| {
+                    crate::error::Error::Internal(format!("extension retirement failed: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Get an [`ActorHandle`] for a registered actor extension.
     ///
     /// Returns `None` if no actor of type `A` was registered, and also while a

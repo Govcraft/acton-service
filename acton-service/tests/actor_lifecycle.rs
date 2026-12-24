@@ -122,6 +122,32 @@ async fn supplied_state_retains_wiring_and_observes_the_first_broadcast() {
     assert!(timeout(LIMIT, child.ask(Count)).await.unwrap().is_err());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_retires_the_current_extension_after_a_restart() {
+    let service = ServiceBuilder::new()
+        .with_config(config())
+        .with_actor::<Listener>()
+        .with_shutdown(async {})
+        .try_build()
+        .unwrap();
+    let state = service.state().clone();
+    let mut child = state.supervised_actor::<Listener>().unwrap().clone();
+    child.current().unwrap().stop().await.unwrap();
+    let restarted = timeout(
+        LIMIT,
+        child.wait_generation(RestartGeneration::FIRST.next()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(restarted.ask(Count).await.unwrap(), 0);
+
+    service.serve().await.unwrap();
+    assert_eq!(child.status().state(), SupervisionState::Retired);
+    assert!(state.actor::<Listener>().is_none());
+    assert!(timeout(LIMIT, restarted.ask(Count)).await.unwrap().is_err());
+}
+
 async fn assert_stopped(worker: &BackgroundWorker) {
     assert!(timeout(LIMIT, worker.task_count())
         .await

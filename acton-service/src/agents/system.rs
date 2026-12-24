@@ -1,7 +1,10 @@
 //! A service owns its Acton executor for exactly as long as its actors.
 //! Tokio continues to drive sockets and other third-party async libraries.
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    extensions::ActorExtensions,
+};
 use acton_reactive::{prelude::*, runtime};
 use std::{sync::Arc, time::Duration};
 
@@ -12,6 +15,7 @@ pub(crate) struct ActorSystem {
     executor: Arc<runtime::Runtime>,
     pub(crate) runtime: ActorRuntime,
     pub(crate) producers: Vec<ActorHandle>,
+    pub(crate) extensions: Option<(SupervisorHandle, ActorExtensions)>,
     #[cfg(feature = "audit")]
     pub(crate) audit: Option<crate::audit::AuditLogger>,
     // Keep externally shared pool actors available through the final
@@ -40,6 +44,7 @@ impl ActorSystem {
             executor: Arc::new(executor),
             runtime,
             producers: Vec::new(),
+            extensions: None,
             #[cfg(feature = "audit")]
             audit: None,
             shared_pools: None,
@@ -68,6 +73,7 @@ impl ActorSystem {
         let executor = self.executor.clone();
         let mut runtime = self.runtime.clone();
         let producers = std::mem::take(&mut self.producers);
+        let extensions = self.extensions.take();
         let shared_pools = self.shared_pools.take();
         #[cfg(feature = "audit")]
         let audit = self.audit.take();
@@ -84,7 +90,16 @@ impl ActorSystem {
                     .map_err(|e| Error::Internal(format!("broker flush failed: {e}")))
             })
             .await;
-            // A failed broker cannot prevent producers from stopping.
+            // A cascade closes the supervisor inbox before its children can
+            // report termination. Retire their slots while it can still reply.
+            let retired = bounded("extension shutdown", async {
+                if let Some((supervisor, children)) = extensions {
+                    children.retire(&supervisor).await?;
+                }
+                Ok(())
+            })
+            .await;
+            // Always stop the other producers, even after an earlier failure.
             let stopped = bounded("producer shutdown", async {
                 for result in futures::future::join_all(producers.iter().map(|p| p.stop())).await {
                     result.map_err(|e| Error::Internal(format!("actor stop failed: {e}")))?;
@@ -92,7 +107,7 @@ impl ActorSystem {
                 Ok(())
             })
             .await;
-            let result = flushed.and(stopped);
+            let result = flushed.and(retired).and(stopped);
             #[cfg(feature = "audit")]
             let result = match audit {
                 Some(logger) => result.and(logger.shutdown().await),
