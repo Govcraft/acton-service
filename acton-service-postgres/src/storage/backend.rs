@@ -2,6 +2,7 @@
 //!
 //! Enforces immutability using `CREATE RULE` to silently discard UPDATE/DELETE operations.
 
+use acton_service_audit::AuditEventId;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -114,6 +115,31 @@ impl PgAuditStorage {
         })?;
 
         Ok(())
+    }
+
+    // DDL participates in the transaction. Other connections never observe an
+    // unprotected table, and cancellation rolls back the rule change as well.
+    async fn purge(
+        &self,
+        delete: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<u64, Error> {
+        let failed = |e| Error::Internal(format!("Failed to purge audit events: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        sqlx::query("DROP RULE IF EXISTS audit_no_delete ON audit_events")
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        let rows = delete
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?
+            .rows_affected();
+        sqlx::query("CREATE RULE audit_no_delete AS ON DELETE TO audit_events DO INSTEAD NOTHING")
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(rows)
     }
 }
 
@@ -288,34 +314,15 @@ impl AuditStorage for PgAuditStorage {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {
-        // Temporarily drop the no-delete rule
-        sqlx::query("DROP RULE IF EXISTS audit_no_delete ON audit_events")
-            .execute(&self.pool)
+    async fn purge_batch(&self, ids: &[AuditEventId]) -> Result<u64, Error> {
+        let ids = ids.iter().map(AuditEventId::as_uuid).collect::<Vec<_>>();
+        self.purge(sqlx::query("DELETE FROM audit_events WHERE id = ANY($1)").bind(ids))
             .await
-            .map_err(|e| Error::Internal(format!("Failed to drop audit_no_delete rule: {}", e)))?;
+    }
 
-        // Perform the delete
-        let result = sqlx::query("DELETE FROM audit_events WHERE timestamp < $1")
-            .bind(cutoff)
-            .execute(&self.pool)
-            .await;
-
-        // Reinstate the rule regardless of delete outcome
-        let reinstate_result = sqlx::query(
-            "CREATE RULE audit_no_delete AS ON DELETE TO audit_events DO INSTEAD NOTHING",
-        )
-        .execute(&self.pool)
-        .await;
-
-        if let Err(e) = reinstate_result {
-            tracing::error!("CRITICAL: Failed to reinstate audit_no_delete rule: {}", e);
-        }
-
-        let rows =
-            result.map_err(|e| Error::Internal(format!("Failed to purge audit events: {}", e)))?;
-
-        Ok(rows.rows_affected())
+    async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {
+        self.purge(sqlx::query("DELETE FROM audit_events WHERE timestamp < $1").bind(cutoff))
+            .await
     }
 
     async fn verify_chain(&self, from_sequence: u64) -> Result<Option<u64>, Error> {

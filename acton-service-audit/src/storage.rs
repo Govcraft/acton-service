@@ -1,5 +1,6 @@
 //! Independent audit persistence contracts.
 use crate::event::{AuditEvent, AuditEventKind, AuditSeverity};
+use crate::AuditEventId;
 use acton_service_core::StorageError as Error;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -347,6 +348,18 @@ pub trait AuditStorage: Send + Sync {
         Err(Error::Internal("query_before not implemented".into()))
     }
 
+    /// Delete only this batch of archived or otherwise expired identifiers.
+    ///
+    /// A cutoff alone can include rows inserted after the archive was written.
+    /// Implementations must leave all other events intact. An unsupported
+    /// adapter must fail closed, so no unarchived batch is silently purged.
+    /// Affected row counts are advisory on stores without DELETE counts.
+    async fn purge_batch(&self, _ids: &[AuditEventId]) -> Result<u64, Error> {
+        Err(Error::Internal(
+            "This audit backend does not support exact retention batches".into(),
+        ))
+    }
+
     /// Purge events with timestamps before the given cutoff
     ///
     /// Temporarily disables immutability protections, performs the delete,
@@ -358,11 +371,8 @@ pub trait AuditStorage: Send + Sync {
     /// Confirm the backend is usable, performing any deferred setup.
     ///
     /// Backends built from an already-connected client are ready immediately.
-    /// Lazily-resolved backends (those built from a pool that connects in the
-    /// background) return an error
-    /// until their connection pool finishes connecting; the audit agent polls
-    /// this before initializing the hash chain so it resumes from the persisted
-    /// sequence instead of restarting at zero.
+    /// A deferred backend may return an error while it connects. Callers
+    /// should wait for readiness before reading the persisted chain head.
     async fn ensure_ready(&self) -> Result<(), Error> {
         Ok(())
     }

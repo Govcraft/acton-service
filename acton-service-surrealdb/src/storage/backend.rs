@@ -2,6 +2,7 @@
 //!
 //! Enforces immutability using `PERMISSIONS FOR update, delete NONE` on the audit_events table.
 
+use acton_service_audit::AuditEventId;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,45 @@ impl SurrealAuditStorage {
             .map_err(|e| Error::Internal(format!("Failed to initialize audit schema: {}", e)))?;
 
         Ok(())
+    }
+
+    // The two permission changes and the delete commit or roll back together.
+    // Only the fixed predicates below are interpolated. Values are bound.
+    async fn purge(&self, cutoff: Option<String>, ids: Vec<RecordId>) -> Result<u64, Error> {
+        let predicate = if cutoff.is_some() {
+            "timestamp < $cutoff"
+        } else {
+            "id IN $ids"
+        };
+        let query = format!(
+            r#"
+            BEGIN TRANSACTION;
+            SELECT count() AS total FROM audit_events WHERE {predicate} GROUP ALL;
+            DEFINE TABLE OVERWRITE audit_events SCHEMAFUL
+                PERMISSIONS FOR select FULL FOR create FULL FOR update NONE FOR delete FULL;
+            DELETE FROM audit_events WHERE {predicate};
+            DEFINE TABLE OVERWRITE audit_events SCHEMAFUL
+                PERMISSIONS FOR select FULL FOR create FULL FOR update NONE FOR delete NONE;
+            COMMIT TRANSACTION;
+        "#
+        );
+        let mut result = self
+            .client
+            .query(query)
+            .bind(("cutoff", cutoff))
+            .bind(("ids", ids))
+            .await
+            .and_then(|response| response.check())
+            .map_err(|e| Error::Internal(format!("Failed to purge audit events: {e}")))?;
+        #[derive(Deserialize, SurrealValue)]
+        struct CountRow {
+            total: i64,
+        }
+        // BEGIN TRANSACTION returns NONE at index zero in SurrealDB 3.
+        let counts: Vec<CountRow> = result
+            .take(1)
+            .map_err(|e| Error::Internal(format!("Failed to decode audit purge count: {e}")))?;
+        Ok(counts.first().map_or(0, |row| row.total as u64))
     }
 }
 
@@ -358,85 +398,16 @@ impl AuditStorage for SurrealAuditStorage {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    async fn purge_batch(&self, ids: &[AuditEventId]) -> Result<u64, Error> {
+        let records = ids
+            .iter()
+            .map(|id| RecordId::new("audit_events", id.as_uuid().to_string()))
+            .collect();
+        self.purge(None, records).await
+    }
+
     async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {
-        let cutoff_str = cutoff.to_rfc3339();
-
-        // Count events to delete first (DELETE doesn't return count directly)
-        let mut count_result = self
-            .client
-            .query("SELECT count() AS total FROM audit_events WHERE timestamp < $cutoff GROUP ALL")
-            .bind(("cutoff", cutoff_str.clone()))
-            .await
-            .and_then(|response| response.check())
-            .map_err(|e| {
-                Error::Internal(format!("Failed to count audit events for purge: {}", e))
-            })?;
-
-        #[derive(Deserialize, SurrealValue)]
-        struct CountRow {
-            total: i64,
-        }
-
-        let count_rows: Vec<CountRow> = count_result
-            .take(0)
-            .map_err(|e| Error::Internal(format!("Failed to decode audit purge count: {e}")))?;
-        let total = count_rows.first().map(|r| r.total).unwrap_or(0);
-
-        // Temporarily allow deletes
-        self.client
-            .query(
-                r#"
-                DEFINE TABLE OVERWRITE audit_events SCHEMAFUL
-                    PERMISSIONS
-                        FOR select FULL
-                        FOR create FULL
-                        FOR update NONE
-                        FOR delete FULL
-                "#,
-            )
-            .await
-            .and_then(|response| response.check())
-            .map_err(|e| {
-                Error::Internal(format!(
-                    "Failed to temporarily allow deletes on audit_events: {}",
-                    e
-                ))
-            })?;
-
-        // Perform the delete
-        let delete_result = self
-            .client
-            .query("DELETE FROM audit_events WHERE timestamp < $cutoff")
-            .bind(("cutoff", cutoff_str))
-            .await
-            .and_then(|response| response.check());
-
-        // Reinstate immutability regardless of delete outcome
-        let reinstate_result = self
-            .client
-            .query(
-                r#"
-                DEFINE TABLE OVERWRITE audit_events SCHEMAFUL
-                    PERMISSIONS
-                        FOR select FULL
-                        FOR create FULL
-                        FOR update NONE
-                        FOR delete NONE
-                "#,
-            )
-            .await
-            .and_then(|response| response.check());
-
-        reinstate_result.map_err(|e| {
-            Error::Internal(format!(
-                "Failed to reinstate audit_events delete protection: {e}"
-            ))
-        })?;
-
-        delete_result
-            .map_err(|e| Error::Internal(format!("Failed to purge audit events: {}", e)))?;
-
-        Ok(total as u64)
+        self.purge(Some(cutoff.to_rfc3339()), Vec::new()).await
     }
 
     async fn verify_chain(&self, from_sequence: u64) -> Result<Option<u64>, Error> {
