@@ -8,6 +8,49 @@ use super::rooms::{RoomId, RoomMember};
 use acton_reactive::prelude::Request;
 use axum::extract::ws::Message;
 
+/// Successful admission, including an idempotent repeat join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinRoomResult {
+    /// Membership was added.
+    Joined,
+    /// This connection was already a member.
+    AlreadyJoined,
+}
+
+/// Reason a room join was refused. Neither membership index is changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinRoomError {
+    /// This connection is already in the configured number of rooms.
+    ConnectionLimit,
+    /// The room has reached its member limit.
+    RoomFull,
+    /// This connection's output channel has closed.
+    Disconnected,
+}
+
+/// Per-broadcast counters. Full queues skip only the newest message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomDelivery {
+    /// Recipients that accepted this message.
+    pub sent: usize,
+    /// Recipients whose queue was full.
+    pub full: usize,
+    /// Closed connections removed from membership.
+    pub closed: usize,
+}
+
+impl Request for JoinRoomRequest {
+    type Response = Result<JoinRoomResult, JoinRoomError>;
+}
+
+impl Request for LeaveRoomRequest {
+    type Response = bool;
+}
+
+impl Request for BroadcastToRoom {
+    type Response = RoomDelivery;
+}
+
 /// Request to join a room
 #[derive(Debug, Clone)]
 pub struct JoinRoomRequest {

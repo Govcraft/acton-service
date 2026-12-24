@@ -78,7 +78,8 @@ pub struct RoomConfig {
     #[serde(default = "default_max_rooms_per_connection")]
     pub max_rooms_per_connection: usize,
 
-    /// Room idle timeout in seconds (auto-cleanup empty rooms)
+    /// Seconds between checks for abandoned, closed connections (0 disables).
+    /// Empty rooms are removed immediately on leave or disconnect.
     #[serde(default = "default_room_idle_timeout")]
     pub idle_timeout_secs: u64,
 }

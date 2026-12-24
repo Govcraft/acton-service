@@ -43,8 +43,8 @@ pub use broadcast::{BroadcastTarget, Broadcaster};
 pub use config::{RoomConfig, WebSocketConfig};
 pub use handler::{ConnectionId, WebSocketConnection};
 pub use messages::{
-    BroadcastToRoom, ConnectionDisconnected, GetRoomInfo, JoinRoomRequest, LeaveRoomRequest,
-    RoomInfoResponse,
+    BroadcastToRoom, ConnectionDisconnected, GetRoomInfo, JoinRoomError, JoinRoomRequest,
+    JoinRoomResult, LeaveRoomRequest, RoomDelivery, RoomInfoResponse,
 };
 pub use rooms::{Room, RoomId, RoomManager, RoomMember, SharedRoomManager};
 

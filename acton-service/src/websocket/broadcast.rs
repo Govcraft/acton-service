@@ -26,7 +26,9 @@ pub enum BroadcastTarget {
 /// Manages broadcasting to connected WebSocket clients
 ///
 /// The `Broadcaster` maintains a registry of active connections and provides
-/// methods to send messages to all or subsets of connections.
+/// methods to send messages to all or subsets of connections. Sending never
+/// waits for a client. A full queue skips this message for that client only,
+/// and the returned count reports the number that actually accepted it.
 ///
 /// # Example
 ///
@@ -88,7 +90,7 @@ impl Broadcaster {
         let mut sent = 0;
 
         for sender in connections.values() {
-            if sender.send(message.clone()).await.is_ok() {
+            if sender.try_send(message.clone()).is_ok() {
                 sent += 1;
             }
         }
@@ -110,7 +112,7 @@ impl Broadcaster {
 
         for id in ids {
             if let Some(sender) = connections.get(id) {
-                if sender.send(message.clone()).await.is_ok() {
+                if sender.try_send(message.clone()).is_ok() {
                     sent += 1;
                 }
             }
@@ -132,7 +134,7 @@ impl Broadcaster {
         let mut sent = 0;
 
         for (id, sender) in connections.iter() {
-            if !exclude.contains(id) && sender.send(message.clone()).await.is_ok() {
+            if !exclude.contains(id) && sender.try_send(message.clone()).is_ok() {
                 sent += 1;
             }
         }
@@ -162,7 +164,7 @@ impl Broadcaster {
     pub async fn send_to(&self, id: &ConnectionId, message: Message) -> bool {
         let connections = self.connections.read().await;
         if let Some(sender) = connections.get(id) {
-            sender.send(message).await.is_ok()
+            sender.try_send(message).is_ok()
         } else {
             false
         }
@@ -279,5 +281,37 @@ mod tests {
             .send_to(&unknown, Message::Text("test".into()))
             .await;
         assert!(!success);
+    }
+
+    #[tokio::test]
+    async fn every_broadcast_path_skips_full_queues_and_releases_the_registry() {
+        let registry = Broadcaster::new();
+        let slow = ConnectionId::new();
+        let fast = ConnectionId::new();
+        let (sender, _buffered) = mpsc::channel(1);
+        let message = Message::Text("hello".into());
+        sender.try_send(message.clone()).unwrap();
+        registry.register(slow.clone(), sender).await;
+        let (sender, mut received) = mpsc::channel(3);
+        registry.register(fast.clone(), sender).await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert!(!registry.send_to(&slow, message.clone()).await);
+            assert_eq!(registry.broadcast_all(message.clone()).await, 1);
+            assert_eq!(
+                registry
+                    .broadcast_to(&[slow.clone(), fast], message.clone())
+                    .await,
+                1
+            );
+            assert_eq!(registry.broadcast_except(&[], message.clone()).await, 1);
+            registry.unregister(&slow).await;
+            assert_eq!(registry.connection_count().await, 1);
+        })
+        .await
+        .expect("a slow client must not hold the registry lock");
+        for _ in 0..3 {
+            assert_eq!(received.try_recv().unwrap(), message);
+        }
     }
 }

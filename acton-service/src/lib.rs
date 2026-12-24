@@ -400,12 +400,17 @@ pub mod prelude {
         // Connection handling
         ConnectionId,
         // Messages
+        GetRoomInfo,
+        JoinRoomError,
         JoinRoomRequest,
+        JoinRoomResult,
         LeaveRoomRequest,
         Message as WsMessage,
         Room,
         RoomConfig,
+        RoomDelivery,
         RoomId,
+        RoomInfoResponse,
         // Room management
         RoomManager,
         RoomMember,
