@@ -604,59 +604,19 @@ task_shutdown_timeout_secs = 5
 cleanup_interval_secs = 300
 ```
 
-{% callout type="note" title="Automatic Agent Spawning" %}
-When `ServiceBuilder::build()` detects configured connection pools, it automatically spawns **pool agents** to manage them. When `[background_worker]` is configured with `enabled = true`, a `BackgroundWorker` agent is also auto-spawned. These agents:
-
-- **Handle connection lifecycle** - Automatic connection, reconnection, and graceful shutdown
-- **Update shared state** - Pools are accessible via `state.db()`, `state.redis()`, `state.nats()`; the background worker via `state.background_worker()`
-- **Report health status** - Pool health is reflected in `/ready` endpoint
-
-You never interact with agents directly - they work transparently behind `AppState`. See [Reactive Architecture](/docs/reactive-architecture) and [Background Worker](/docs/background-worker) for details.
-{% /callout %}
-
 ### Understanding lazy_init
 
-{% callout type="note" title="Default Behavior" %}
-By default, `lazy_init = true` makes services start immediately while connecting to dependencies in the background. This prevents slow dependencies from blocking your service startup.
-{% /callout %}
+Build actor-backed services with `ServiceBuilder::try_build()` in a multi-threaded Tokio runtime. Each configured connection starts independently. The service publishes clients through `AppState`. The [background worker](/docs/background-worker) starts when its `enabled` flag is set.
 
-**The Problem lazy_init Solves:**
+| Setting | Startup behavior |
+| --- | --- |
+| `lazy_init = true` (default) | Start the connection in the background. Client accessors return `None` until connected |
+| `lazy_init = false` | Wait up to 30 seconds for the initial result. A required connection failure prevents startup |
+| `auth.key_rotation.enabled = true` | Wait for primary storage and a signing key, including with lazy or optional storage |
 
-Without lazy initialization, a slow database connection can block service startup for 30+ seconds:
-
-```bash
-# Without lazy_init (blocking startup)
-2024-01-01 10:00:00 INFO Starting service
-2024-01-01 10:00:00 INFO Connecting to database...
-[30 second pause while waiting for database]
-2024-01-01 10:00:30 INFO Database connected
-2024-01-01 10:00:30 INFO Service ready on port 8080
-```
-
-With lazy_init enabled (default), service starts immediately:
-
-```bash
-# With lazy_init=true (non-blocking)
-2024-01-01 10:00:00 INFO Starting service
-2024-01-01 10:00:00 INFO Database connection starting in background
-2024-01-01 10:00:00 INFO Service ready on port 8080  ← Started immediately!
-2024-01-01 10:00:05 INFO Database connected successfully
-```
+See [Reactive Architecture](/docs/reactive-architecture) for connection phases and shutdown ordering.
 
 ### Configuration Options
-
-**`lazy_init`** - Connection initialization strategy (default: `true`)
-- **`true`** (recommended): Service starts immediately, connections happen in background
-- **`false`**: Service waits for all connections before starting (blocks startup)
-
-**When startup begins:**
-```rust
-lazy_init = true  → Service binds port, accepts requests immediately
-                    Connections attempt in background with retries
-
-lazy_init = false → Service waits for connection before binding port
-                    Retries happen during startup (blocks)
-```
 
 **`optional`** - Dependency requirement level (default: `false`)
 - **`true`**: Service can operate without this dependency (degrades gracefully)

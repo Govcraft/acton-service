@@ -137,7 +137,7 @@ max_members = 1000
 # Maximum rooms a connection can join (default: 10)
 max_rooms_per_connection = 10
 
-# Room idle timeout before cleanup (default: 3600s / 1 hour)
+# Sweep closed connections every hour. Zero disables the sweep.
 idle_timeout_secs = 3600
 ```
 
@@ -187,7 +187,7 @@ connection.send(Message::Text("Hello".into())).await;
 
 ## Broadcasting
 
-The `Broadcaster` manages multiple connections and enables efficient message distribution.
+`Broadcaster` sends to a registry of connections. Each call tries the selected queues once. A full queue skips the newest message for that client. Broadcast methods return the number of queues that accepted it. `send_to` returns `false` for a full, closed or absent recipient. Unregister each connection on disconnect.
 
 ### Setup
 
@@ -226,311 +226,70 @@ broadcaster.broadcast_except(
 ).await;
 ```
 
-### Complete Broadcasting Example
+## Room Management
+
+Enable `[websocket]` and `[websocket.rooms]` in configuration to start the service-owned room actor. Both `enabled` flags default to `true` when the sections are present. An absent WebSocket configuration keeps room management off. Get a handle from `state.room_manager()` in the upgrade handler. `SharedRoomManager` is an alias for the cloneable Acton handle.
+
+### Join and leave a room
+
+Give each socket one bounded output queue. Retain the receiver for the socket's write loop. A join succeeds with `Joined` or `AlreadyJoined`. A rejection reports `ConnectionLimit`, `RoomFull` or `Disconnected`. A failed Acton request is a separate delivery error.
 
 ```rust
 use acton_service::prelude::*;
-use acton_service::websocket::{
-    Broadcaster, ConnectionId, Message, WebSocket, WebSocketUpgrade,
-};
-use futures::{SinkExt, StreamExt};
-use std::sync::Arc;
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    Extension(broadcaster): Extension<Arc<Broadcaster>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, broadcaster))
+let rooms = state.room_manager().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+let id = ConnectionId::new();
+let (tx, mut rx) = tokio::sync::mpsc::channel::<WsMessage>(32);
+let member = RoomMember::new(id.clone(), tx);
+
+let joined = rooms.ask(JoinRoomRequest::new("general", member)).await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+if joined.is_err() {
+    return Err(StatusCode::CONFLICT);
 }
 
-async fn handle_socket(socket: WebSocket, broadcaster: Arc<Broadcaster>) {
-    let (mut sender, mut receiver) = socket.split();
-    let connection_id = ConnectionId::new();
+let result = rooms.ask(BroadcastToRoom::new(
+    "general", WsMessage::Text("Hello".into())
+)).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-    // Create channel for this connection
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(32);
-
-    // Register with broadcaster
-    broadcaster.register(connection_id.clone(), tx.clone()).await;
-
-    // Forward messages from channel to WebSocket
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if sender.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Process incoming messages
-    while let Some(Ok(msg)) = receiver.next().await {
-        match msg {
-            Message::Text(text) => {
-                // Broadcast to all other connections
-                broadcaster
-                    .broadcast_except(
-                        &[connection_id],
-                        Message::Text(text),
-                    )
-                    .await;
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
-
-    // Cleanup
-    broadcaster.unregister(&connection_id).await;
-    send_task.abort();
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    let broadcaster = Arc::new(Broadcaster::new());
-
-    let routes = VersionedApiBuilder::new()
-        .with_base_path("/api")
-        .add_version(ApiVersion::V1, |router| {
-            router
-                .route("/ws", get(ws_handler))
-                .layer(Extension(broadcaster.clone()))
-        })
-        .build_routes();
-
-    ServiceBuilder::new()
-        .with_routes(routes)
-        .build()
-        .serve()
-        .await
-}
+let info = rooms.ask(GetRoomInfo::new("general")).await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+let removed = rooms.ask(LeaveRoomRequest::new("general", id.clone())).await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+rooms.send(ConnectionDisconnected::new(id)).await;
 ```
 
----
+`RoomDelivery` counts `sent`, `full` and `closed`. A full queue drops only this message for its recipient. Closed channels trigger removal from every room. Use `BroadcastToRoom::excluding_sender` when the sender already has a local copy.
 
-## Room Management
-
-For chat-like applications, use the actor-based `RoomManager`:
-
-### Room Types
-
-```rust
-use acton_service::websocket::{RoomId, RoomMember, Room};
-
-// Room identifier
-let room_id = RoomId::new("general");
-
-// Room member with sender channel
-let member = RoomMember::new(connection_id, sender_channel);
-
-// Room with members and metadata
-let room = Room::new(room_id);
-```
-
-### RoomManager Actor
-
-The `RoomManager` handles room operations through actor messages:
-
-```rust
-use acton_service::websocket::{
-    RoomManager, SharedRoomManager,
-    JoinRoomRequest, LeaveRoomRequest, BroadcastToRoom,
-    ConnectionDisconnected, GetRoomInfo,
-};
-use acton_reactive::prelude::*;
-
-// Spawn the room manager actor
-let room_manager: SharedRoomManager = RoomManager::spawn().await?;
-
-// Join a room
-room_manager.send(JoinRoomRequest {
-    room_id: RoomId::new("general"),
-    connection_id,
-    sender: tx.clone(),
-}).await;
-
-// Leave a room
-room_manager.send(LeaveRoomRequest {
-    room_id: RoomId::new("general"),
-    connection_id,
-}).await;
-
-// Broadcast to room members
-room_manager.send(BroadcastToRoom {
-    room_id: RoomId::new("general"),
-    message: Message::Text("Hello room!".into()),
-    exclude: Some(connection_id), // Exclude sender
-}).await;
-
-// Handle connection disconnect (leaves all rooms)
-room_manager.send(ConnectionDisconnected {
-    connection_id,
-}).await;
-
-// Get room information
-let info = room_manager.ask(GetRoomInfo {
-    room_id: RoomId::new("general"),
-}).await?;
-
-if let Some(room_info) = info {
-    println!("Room has {} members", room_info.member_count);
-}
-```
-
----
+`GetRoomInfo` returns `exists` and `member_count`. A leave returns whether a member was removed. Send `ConnectionDisconnected` on exit to remove all memberships. Empty rooms disappear immediately. The periodic sweep also reclaims closed channels left behind by cancelled socket tasks.
 
 ## Chat Server Example
 
-Complete chat server with room support:
-
-```rust
-use acton_service::prelude::*;
-use acton_service::websocket::{
-    Broadcaster, ConnectionId, Message, WebSocket, WebSocketUpgrade,
-};
-use futures::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum IncomingMessage {
-    Join { room: String },
-    Leave { room: String },
-    Message { room: String, content: String },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum OutgoingMessage {
-    Joined { room: String },
-    Left { room: String },
-    Message { room: String, content: String, from: String },
-    Error { message: String },
-    System { message: String },
-}
-
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    Extension(broadcaster): Extension<Arc<Broadcaster>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, broadcaster))
-}
-
-async fn handle_socket(socket: WebSocket, broadcaster: Arc<Broadcaster>) {
-    let (mut sender, mut receiver) = socket.split();
-    let connection_id = ConnectionId::new();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(32);
-
-    broadcaster.register(connection_id.clone(), tx.clone()).await;
-
-    // Send welcome
-    let welcome = OutgoingMessage::System {
-        message: format!("Connected as {}", connection_id),
-    };
-    let _ = sender
-        .send(Message::Text(serde_json::to_string(&welcome).unwrap().into()))
-        .await;
-
-    // Forward task
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if sender.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Process messages
-    while let Some(Ok(Message::Text(text))) = receiver.next().await {
-        match serde_json::from_str::<IncomingMessage>(&text) {
-            Ok(IncomingMessage::Join { room }) => {
-                let response = OutgoingMessage::Joined { room };
-                let _ = tx
-                    .send(Message::Text(serde_json::to_string(&response).unwrap().into()))
-                    .await;
-            }
-            Ok(IncomingMessage::Message { room, content }) => {
-                let broadcast = OutgoingMessage::Message {
-                    room,
-                    content,
-                    from: connection_id.to_string(),
-                };
-                let _ = broadcaster
-                    .broadcast_except(
-                        &[connection_id],
-                        Message::Text(serde_json::to_string(&broadcast).unwrap().into()),
-                    )
-                    .await;
-            }
-            Ok(IncomingMessage::Leave { room }) => {
-                let response = OutgoingMessage::Left { room };
-                let _ = tx
-                    .send(Message::Text(serde_json::to_string(&response).unwrap().into()))
-                    .await;
-            }
-            Err(e) => {
-                let error = OutgoingMessage::Error {
-                    message: format!("Invalid message: {}", e),
-                };
-                let _ = tx
-                    .send(Message::Text(serde_json::to_string(&error).unwrap().into()))
-                    .await;
-            }
-        }
-    }
-
-    broadcaster.unregister(&connection_id).await;
-    send_task.abort();
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
-
-    let broadcaster = Arc::new(Broadcaster::new());
-
-    let routes = VersionedApiBuilder::new()
-        .with_base_path("/api")
-        .add_version(ApiVersion::V1, |router| {
-            router
-                .route("/ws", get(ws_handler))
-                .layer(Extension(broadcaster.clone()))
-        })
-        .build_routes();
-
-    let mut config = Config::<()>::default();
-    config.service.name = "chat-server".to_string();
-    config.service.port = 8080;
-
-    tracing::info!("Chat server starting on ws://localhost:8080/api/v1/ws");
-
-    ServiceBuilder::new()
-        .with_config(config)
-        .with_routes(routes)
-        .build()
-        .serve()
-        .await
-}
-```
-
-### Testing the Chat Server
+Run the complete example from the repository.
 
 ```bash
-# Terminal 1: Start server
-cargo run --example chat-server --features websocket
-
-# Terminal 2: Connect client 1
-websocat ws://localhost:8080/api/v1/ws
-{"type": "join", "room": "general"}
-{"type": "message", "room": "general", "content": "Hello!"}
-
-# Terminal 3: Connect client 2
-websocat ws://localhost:8080/api/v1/ws
-{"type": "join", "room": "general"}
-# Receives: {"type":"message","room":"general","content":"Hello!","from":"..."}
+cargo run -p acton-service --example chat-server --features websocket
 ```
+
+Connect two clients to `ws://127.0.0.1:8080/api/v1/ws`. Send this message from both clients and wait for each `joined` response.
+
+```json
+{"type":"join","room":"general"}
+```
+
+Send a message from the first client. Both room members should see one copy.
+
+```json
+{"type":"message","room":"general","content":"Hello!"}
+```
+
+Leave the room from the second client. Its next attempt to send to `general` should return an error. Messages to other rooms remain separate.
+
+```json
+{"type":"leave","room":"general"}
+```
+
+The example checks membership before publishing. Applications should also authorize the initial join according to their access rules.
 
 ---
 

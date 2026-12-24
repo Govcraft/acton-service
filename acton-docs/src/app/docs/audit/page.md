@@ -16,26 +16,34 @@ Tamper-evident audit logging with BLAKE3 hash chaining, automatic auth event cap
 
 ## Overview
 
-acton-service provides immutable audit trails for security compliance. Every audit event is sealed into a BLAKE3 hash chain, guaranteeing tamper detection. Events are processed sequentially by an internal actor, persisted to your configured database backend with append-only enforcement, and exported to SIEM systems via Syslog or OTLP.
+The audit actor resumes the persisted chain before it processes new events. It seals, appends and exports each admitted event in order. If an append fails, the next write reloads the persisted head before choosing a sequence number.
 
-{% callout type="note" title="Actor-Based Processing" %}
-Audit events are processed by an **AuditAgent** (acton-reactive actor) that owns the hash chain state and guarantees correct ordering. Events are sent via fire-and-forget message passing, so audit logging never blocks request handling. Events emitted during startup — including the `ConfigLoaded` compliance event — are buffered until the hash chain initializes, then sealed in emission order, so nothing is lost while storage connects. See [Reactive Architecture](/docs/reactive-architecture) for details.
-{% /callout %}
+For a service-managed database, the actor waits for the pool's connection result. The connection, schema setup and initial chain read share a 30-second deadline. A failed connection is reported through `flush()` and service shutdown. A PostgreSQL pool supplied with `AppState::builder().db_pool(pool)` also supports persistence without a database URL in the service configuration. The caller retains ownership of that pool. An explicit `audit_storage` takes priority.
 
-### How It Works
+### Admission and delivery
 
-```text
-HTTP Request --> AuditMiddleware --> ActorHandle::send() --> AuditAgent --+--> DB (append-only)
-Auth Events --> AuditLogger.log() -------------------------+             +--> Syslog RFC 5424
-                                                                         +--> OTLP Logs (optional)
-```
+The mailbox holds up to 1,024 pending messages, including events submitted during startup. The actor waits for storage readiness for up to 30 seconds. Requests can continue while it waits.
+
+- `logger.try_log(event)?` admits an event immediately or returns an error when the mailbox is full or closed. Choose how your operation should handle rejection.
+- `logger.log(event).await` is the convenience path. It records rejected events and reports them through tracing and subsequent flushes.
+- `logger.flush().await?` waits up to 35 seconds for earlier accepted writes and configured exports. The first storage or syslog failure remains visible. A timeout means delivery is unconfirmed.
+
+The service stops producers before closing audit admission. It drains accepted events before releasing the database pools. Await `serve()` to observe shutdown errors. For standalone Acton runtimes, use `AuditAgent::spawn_logger` and flush the logger before shutting down the runtime.
+
+### Retention
+
+Set `retention_days` under `[audit]` to enable cleanup on a persistent backend. `cleanup_interval_hours` must be positive and defaults to 24. Set `archive_path` to publish JSONL files before removing records.
+
+Each pass selects up to 10,000 expired events at a time. The writer stages the file in the same directory, syncs its contents and publishes the archive before deleting the selected IDs. If publication fails, the batch stays in storage. A retry of an identical batch checks every byte of an existing archive. Changed batches can overlap a previous archive, so deduplicate imports by event ID. An interrupted write can leave a hidden `.partial` file.
+
+Custom `AuditStorage` implementations need `query_before` and `purge_batch` for retention. The default purge method refuses deletion. The actor never widens a selected batch into a time-based purge.
 
 ### Feature Interactions
 
 | Features Enabled | Behavior |
 |---|---|
 | `audit` alone | In-memory hash chain + syslog export |
-| `audit` + `database`/`turso`/`surrealdb` | Persistent append-only storage |
+| `audit` + `database`/`mssql`/`turso`/`surrealdb` | Persistent append-only storage |
 | `audit` + `clickhouse` | Analytical audit storage (MergeTree, time-partitioned) |
 | `audit` + `observability` | OTLP log export via tracing |
 | `audit` + token auth (PASETO/JWT) | Automatic auth event emission |

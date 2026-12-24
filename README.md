@@ -819,7 +819,7 @@ acton-service is built on production-proven Rust libraries:
 - **Events**: [async-nats](https://github.com/nats-io/nats.rs) - NATS client
 - **Tokens**: [rusty_paseto](https://github.com/rrrodzilla/rusty_paseto) - PASETO implementation
 - **Observability**: [OpenTelemetry](https://github.com/open-telemetry/opentelemetry-rust) - Distributed tracing
-- **Concurrency**: [acton-reactive](https://github.com/Govcraft/acton-reactive) - Actor-based background workers
+- **Concurrency** uses [Acton Reactive 12](https://github.com/Govcraft/acton-reactive) for supervised extensions, connection startup, background jobs, audit delivery, key rotation and WebSocket rooms. See the [runtime and migration guide](https://govcraft.github.io/acton-service/docs/reactive-architecture).
 
 Design principles:
 

@@ -13,6 +13,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `jsonwebtoken::errors::Error`, so code that names or matches that type must
   depend on `jsonwebtoken` 12. HMAC key constructors in 12 return `Result`;
   acton-service maps those failures to `Error::Jwt`.
+- The workspace uses Acton Reactive 12 and `acton-tokio` 12. Update any direct
+  Acton dependency used with service handles. The service prelude exposes
+  `ActorRequest` and `ActorBroadcaster` to avoid gRPC and WebSocket name collisions.
+- Actor-backed services require a multi-threaded Tokio host. `try_build()` rejects
+  duplicate extension types, failed required eager connections and key rotation
+  without a working primary store. Audit logging defaults to enabled with `audit`.
+- Pool `*_lock()` accessors return read-only `PoolReader` views. Read an owned
+  snapshot with `read().await` or use the client accessor directly. Add
+  `initialization` to complete `PoolHealthSummary` literals.
+- `SharedRoomManager` is an `ActorHandle`. Room sends and registry broadcasts
+  skip a recipient's newest message when its queue is full. Use typed `ask`
+  requests for admission and delivery counts.
+- A task ID remains reserved until its terminal record is removed. Use
+  `try_submit` to handle rejection, then `wait_for_task` for completion.
+- Automatic signing key rotation uses PASETO v4.local or JWT HS256. A named
+  token must match an unexpired key. A rotation-enabled generator fails if
+  no active signing key is available. Unnamed legacy tokens retain static validation.
+- Custom storage backends need `AuditStorage::purge_batch` for retention,
+  `KeyRotationStorage::replace_active_key` for atomic rotation and
+  `set_missing_drain_deadline` for legacy rows. Multi-service stores should
+  implement `retire_expired_for` to scope retirement to one service.
+
+### Changed
+
+- The service owns its actor executor and supervises extensions independently.
+  Startup waits for extension subscriptions. Failed startup, failed bind,
+  cancellation and dropped services also stop their actors.
+- Pool agents publish connected clients, report connecting or failed states,
+  and cancel pending connections on shutdown. Supplied state retains its clients.
+- Audit startup awaits the selected pool's readiness reply. An injected
+  PostgreSQL pool also enables persistence without a configured database URL.
+  The audit mailbox bounds admission. `try_log` reports rejection and `flush`
+  waits for earlier accepted writes and exports. Shutdown drains the writer
+  before closing pools. Retention archives and purges the same exact IDs.
+  Identical archive retries verify the existing file. Changed batches may overlap.
+- Account, lockout and audit alert hooks use one bounded queue per handler.
+  Use `shutdown_notifications` to drain application-owned services before exit.
 
 ### Security
 
