@@ -99,7 +99,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-acton-service = "0.46"
+acton-service = "0.48"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -442,7 +442,7 @@ password in the connection string:
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["mssql"] }
+acton-service = { version = "0.48", features = ["mssql"] }
 ```
 
 Then select integrated authentication in the service configuration:
@@ -462,7 +462,7 @@ proxy and forward identity only over an allowlisted mTLS connection:
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["windows-auth"] }
+acton-service = { version = "0.48", features = ["windows-auth"] }
 ```
 
 Configure the trusted proxy and its exact group-to-role mappings in the service
@@ -609,7 +609,7 @@ Defaults: `http`, `observability`, `crypto-aws-lc-rs`. Enable only what you need
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["grpc", "database", "cache"] }
+acton-service = { version = "0.48", features = ["grpc", "database", "cache"] }
 ```
 
 **Transports & protocols**
@@ -686,7 +686,7 @@ Or use `full` to enable everything (with PostgreSQL as the database backend):
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["full"] }
+acton-service = { version = "0.48", features = ["full"] }
 ```
 
 See the [Feature Flags guide](https://govcraft.github.io/acton-service/docs/feature-flags) for a decision tree.
@@ -703,7 +703,7 @@ that `aws-lc-rs` requires at build time:
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", default-features = false, features = [
+acton-service = { version = "0.48", default-features = false, features = [
     "http",
     "observability",
     "crypto-ring",
@@ -880,7 +880,7 @@ acton-service is built on tokio and axum, which are known for excellent performa
 ### Docker
 
 ```dockerfile
-FROM rust:1.84-slim as builder
+FROM rust:1.99-slim-bookworm AS builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release

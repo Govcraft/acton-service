@@ -10,7 +10,7 @@ Get a backend service running in 5 minutes with automatic health checks and obse
 
 ## Prerequisites
 
-- Rust 1.84 or later installed
+- Stable Rust and Cargo (release builds use Rust 1.99.0)
 - Basic familiarity with async Rust
 - 5 minutes of your time
 

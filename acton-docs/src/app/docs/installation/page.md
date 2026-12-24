@@ -12,15 +12,10 @@ Get acton-service installed and ready for development in minutes. Choose between
 
 ## Prerequisites
 
-Before installing acton-service, ensure you have:
-
-- **Rust 1.84 or later** - acton-service requires recent Rust features for type-enforced versioning
-- **Cargo** - Rust's package manager (comes with Rust)
-
-Verify your installation:
+Install stable Rust with Cargo. The acton-service workspace and release builds use Rust 1.99.0. Check the active toolchain in your project directory.
 
 ```bash
-rustc --version  # Should show 1.84.0 or later
+rustc --version
 cargo --version
 ```
 
@@ -176,7 +171,7 @@ Now that you have acton-service installed:
 
 ### Rust Version Too Old
 
-If you see compilation errors about missing features, ensure Rust 1.84 or later:
+If a dependency requires a newer compiler, update stable Rust and check which toolchain your project selects.
 
 ```bash
 rustup update stable

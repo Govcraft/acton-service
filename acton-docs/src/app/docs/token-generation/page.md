@@ -252,6 +252,10 @@ check_interval_secs = 60
 drain_grace_period_secs = 300
 ```
 
+Before upgrading a service that already uses rotation, check for more than one active key per service and reconcile duplicates. PostgreSQL, SQL Server and Turso enforce this with the `idx_signing_keys_active` unique index. SurrealDB uses the `signing_key_heads` table. Apply the schema changes ahead of deployment or allow the service to create them at startup.
+
+Both `rotation_period_secs` and `check_interval_secs` must be positive. If you configure `bootstrap_key_path` for the first startup, supply exactly 32 raw bytes. Once the store has an active key, the manager reuses it.
+
 The service installs the manager on its configured HTTP and gRPC validators. Pass the same manager to the generator your application creates.
 
 ```rust

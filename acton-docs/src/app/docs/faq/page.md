@@ -141,7 +141,7 @@ acton-service produces a standard Rust binary. Deploy like any other application
 
 **Docker**:
 ```dockerfile
-FROM rust:1.84 as builder
+FROM rust:1.99-bookworm AS builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release
@@ -186,16 +186,11 @@ async fn test_api_endpoint() {
 
 ---
 
-## What's the minimum Rust version required?
+## Which Rust version should I use?
 
-acton-service requires **Rust 1.84 or later**.
+Use stable Rust. The workspace pins Rust 1.99.0 in `rust-toolchain.toml`, and release builds use that version. The crate does not declare a minimum supported Rust version.
 
-The framework uses modern Rust features:
-- Async/await
-- `impl Trait` in return position
-- Generic associated types (GATs)
-
-Update Rust with: `rustup update stable`
+Run `rustup update stable` to update your stable toolchain.
 
 ---
 
