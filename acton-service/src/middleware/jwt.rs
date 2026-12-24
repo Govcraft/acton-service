@@ -22,11 +22,8 @@ use crate::auth::key_rotation::manager::KeyManager;
 
 /// JWT authentication middleware state
 ///
-/// When a [`KeyManager`] is configured via [`with_key_manager`](Self::with_key_manager),
-/// validation extracts the `kid` from the JWT header and looks up the corresponding
-/// key in the rotation system. If the `kid` is not found or absent, it falls back to
-/// trying all verification keys or the static key. This ensures backward compatibility
-/// with tokens issued before key rotation was enabled.
+/// With rotation enabled, a key ID in the JWT header selects one
+/// active or draining key. Only tokens without a key ID use the static key.
 #[derive(Clone)]
 pub struct JwtAuth {
     decoding_key: Arc<DecodingKey>,
@@ -141,12 +138,8 @@ impl JwtAuth {
 
     /// Set the key manager for key rotation support
     ///
-    /// When a key manager is configured, token validation will first attempt to
-    /// extract the `kid` from the JWT header and look up the corresponding key.
-    /// If the `kid` is not found in the rotation system or is absent from the
-    /// header, it falls back to trying all verification keys, then the static
-    /// key. This ensures backward compatibility with tokens issued before key
-    /// rotation was enabled.
+    /// Named tokens require an unexpired key from the service's rotation
+    /// set. The static key remains available for legacy, unnamed tokens.
     #[cfg(feature = "auth")]
     pub fn with_key_manager(mut self, key_manager: Arc<KeyManager>) -> Self {
         self.key_manager = Some(key_manager);
@@ -245,7 +238,7 @@ impl JwtAuth {
         };
 
         // Validate token and extract claims
-        let claims = match auth.validate_token(&token) {
+        let claims = match auth.validate_token_async(&token).await {
             Ok(c) => c,
             Err(e) => {
                 #[cfg(feature = "audit")]
@@ -347,75 +340,46 @@ impl TokenValidator for JwtAuth {
     }
 
     fn validate_token(&self, token: &str) -> Result<Claims, Error> {
-        crate::crypto::ensure_jwt_crypto_provider();
-        // If key_manager is configured, try to use rotated keys first
         #[cfg(feature = "auth")]
-        if let Some(ref km) = self.key_manager {
-            // Extract kid from JWT header (this does not verify the token)
-            if let Ok(header) = decode_header(token) {
-                if let Some(ref kid) = header.kid {
-                    // Look up the specific key by kid
-                    let cached_key = tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(km.get_verification_key(kid))
-                    })?;
-
-                    if let Some(cached) = cached_key {
-                        let decoding_key =
-                            create_decoding_key(&cached.key_material, &self.validation)?;
-                        let token_data = decode::<Claims>(token, &decoding_key, &self.validation)?;
-                        return Ok(token_data.claims);
-                    }
-
-                    // kid not found in rotation system -- try all verification keys
-                    let all_keys = tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(km.get_all_verification_keys())
-                    })?;
-
-                    for cached in &all_keys {
-                        if let Ok(dk) = create_decoding_key(&cached.key_material, &self.validation)
-                        {
-                            if let Ok(token_data) = decode::<Claims>(token, &dk, &self.validation) {
-                                return Ok(token_data.claims);
-                            }
-                        }
-                    }
-                }
-                // No kid in header -- fall through to static key
+        if let Some(manager) = &self.key_manager {
+            if let Some(kid) = decode_header(token)?.kid {
+                let key = manager
+                    .cached_verification_key(&kid)?
+                    .ok_or_else(|| Error::Unauthorized("unknown or retired signing key".into()))?;
+                return self.verify(token, Some(&key.key_material));
             }
         }
+        self.verify(token, None)
+    }
 
-        // Default: validate with the static key
-        let token_data = decode::<Claims>(token, &self.decoding_key, &self.validation)?;
-        Ok(token_data.claims)
+    #[cfg(feature = "auth")]
+    async fn validate_token_async(&self, token: &str) -> Result<Claims, Error> {
+        if let Some(manager) = &self.key_manager {
+            if let Some(kid) = decode_header(token)?.kid {
+                let key = manager
+                    .get_verification_key(&kid)
+                    .await?
+                    .ok_or_else(|| Error::Unauthorized("unknown or retired signing key".into()))?;
+                return self.verify(token, Some(&key.key_material));
+            }
+        }
+        self.verify(token, None)
     }
 }
 
-/// Create a [`DecodingKey`] from raw key bytes based on the validation's algorithm
-#[cfg(feature = "auth")]
-fn create_decoding_key(key_bytes: &[u8], validation: &Validation) -> Result<DecodingKey, Error> {
-    // The Validation struct stores the allowed algorithms; use the first one
-    let algorithm = validation
-        .algorithms
-        .first()
-        .copied()
-        .unwrap_or(Algorithm::HS256);
-
-    match algorithm {
-        Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => {
-            DecodingKey::from_rsa_pem(key_bytes).map_err(|e| Error::Jwt(Box::new(e)))
-        }
-        Algorithm::ES256 | Algorithm::ES384 => {
-            DecodingKey::from_ec_pem(key_bytes).map_err(|e| Error::Jwt(Box::new(e)))
-        }
-        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
-            DecodingKey::from_secret(key_bytes).map_err(|e| Error::Jwt(Box::new(e)))
-        }
-        _ => Err(Error::Internal(format!(
-            "unsupported algorithm for key rotation: {:?}",
-            algorithm
-        ))),
+impl JwtAuth {
+    fn verify(&self, token: &str, key_bytes: Option<&[u8]>) -> Result<Claims, Error> {
+        crate::crypto::ensure_jwt_crypto_provider();
+        let rotated;
+        let decoding_key = if let Some(bytes) = key_bytes {
+            if self.validation.algorithms.as_slice() != [Algorithm::HS256] {
+                return Err(Error::Internal("JWT key rotation requires HS256".into()));
+            }
+            rotated = DecodingKey::from_secret(bytes).map_err(|e| Error::Jwt(Box::new(e)))?;
+            &rotated
+        } else {
+            &self.decoding_key
+        };
+        Ok(decode::<Claims>(token, decoding_key, &self.validation)?.claims)
     }
 }
-
-// Note: Claims tests are in the token module since Claims is defined there.
-// Integration tests for JWT validation would require generating test keys.

@@ -147,21 +147,17 @@ impl JwtGenerator {
 
         // If a key manager is configured, use the active signing key from rotation
         if let Some(ref km) = self.key_manager {
-            let cached_key = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(km.get_signing_key())
-            })?;
-
-            if let Some(cached) = cached_key {
-                let mut header = Header::new(self.algorithm);
-                header.kid = Some(cached.kid.clone());
-                let encoding_key = create_encoding_key(&cached.key_material, self.algorithm)?;
-                return encode(&header, &jwt_claims, &encoding_key)
-                    .map_err(|e| Error::Jwt(Box::new(e)));
+            if self.algorithm != Algorithm::HS256 {
+                return Err(Error::Internal("JWT key rotation requires HS256".into()));
             }
-            // No active key in rotation system; fall through to static key
-            tracing::warn!(
-                "key rotation enabled but no active signing key found, using static key"
-            );
+            let cached = km
+                .cached_signing_key()?
+                .ok_or_else(|| Error::Internal("key rotation has no active signing key".into()))?;
+            let mut header = Header::new(self.algorithm);
+            header.kid = Some(cached.kid.clone());
+            let encoding_key = create_encoding_key(&cached.key_material, self.algorithm)?;
+            return encode(&header, &jwt_claims, &encoding_key)
+                .map_err(|e| Error::Jwt(Box::new(e)));
         }
 
         let header = Header::new(self.algorithm);

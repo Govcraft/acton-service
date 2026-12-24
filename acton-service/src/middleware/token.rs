@@ -132,6 +132,14 @@ pub trait TokenValidator: Send + Sync + Clone {
     /// Callers must await `check_revocation` before authorizing these claims.
     fn validate_token(&self, token: &str) -> Result<Claims, Error>;
 
+    /// Validate with access to the latest verification keys. HTTP and gRPC
+    /// use this path so a rotation by a peer can be observed on a cache miss.
+    /// Synchronous callers use the last published snapshot. Both paths still
+    /// require a separate [Self::check_revocation] before authorization.
+    async fn validate_token_async(&self, token: &str) -> Result<Claims, Error> {
+        self.validate_token(token)
+    }
+
     /// Check storage-backed revocation after cryptographic validation.
     async fn check_revocation(&self, _claims: &Claims) -> Result<(), Error> {
         Ok(())

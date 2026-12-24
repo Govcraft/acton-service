@@ -520,8 +520,10 @@ where
         let validator = self.validator.clone();
         Box::pin(async move {
             if !public {
-                let validated =
-                    extract_token(req.headers()).and_then(|token| validator.validate_token(&token));
+                let validated = match extract_token(req.headers()) {
+                    Ok(token) => validator.validate_token_async(&token).await,
+                    Err(error) => Err(error),
+                };
                 let claims = match validated {
                     Ok(claims) => claims,
                     Err(error) => return Ok(Status::unauthenticated(error.to_string()).into_http()),
