@@ -4,11 +4,10 @@
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
-use std::time::Duration;
 
-use acton_reactive::prelude::{ActonApp, ActorHandleInterface};
+use acton_reactive::prelude::ActonApp;
 use acton_service::{
     audit::{
         AuditAgent, AuditConfig, AuditEvent, AuditEventKind, AuditSeverity, AuditStorage,
@@ -30,12 +29,13 @@ impl<S: tracing::Subscriber> Layer<S> for CaptureAuditRecords {
     }
 }
 
-struct CapturingStorage(tokio::sync::watch::Sender<Option<AuditEvent>>);
+#[derive(Default)]
+struct CapturingStorage(OnceLock<AuditEvent>);
 
 #[async_trait]
 impl AuditStorage for CapturingStorage {
     async fn append(&self, event: &AuditEvent) -> Result<(), Error> {
-        self.0.send_replace(Some(event.clone()));
+        self.0.set(event.clone()).expect("one event per agent");
         Ok(())
     }
 
@@ -57,9 +57,8 @@ impl AuditStorage for CapturingStorage {
     }
 }
 
-// A current-thread runtime makes the storage notification a deterministic
-// barrier: append returns immediately, and with syslog disabled the writer
-// emits its tracing record before yielding. Only then can this test resume.
+// The flush must acknowledge both persistence and tracing, even when
+// the test and Acton run on independent schedulers.
 #[tokio::test]
 async fn otlp_flag_controls_audit_tracing_without_disabling_persistence() {
     let records = Arc::new(AtomicUsize::new(0));
@@ -74,8 +73,7 @@ async fn otlp_flag_controls_audit_tracing_without_disabling_persistence() {
     );
     let mut runtime = ActonApp::launch_async().await;
     for (enabled, expected_records) in [(false, 0), (true, 1)] {
-        let storage = Arc::new(CapturingStorage(tokio::sync::watch::Sender::new(None)));
-        let mut persisted = storage.0.subscribe();
+        let storage = Arc::new(CapturingStorage::default());
         let config = AuditConfig {
             otlp_logs_enabled: enabled,
             syslog: SyslogConfig {
@@ -84,10 +82,10 @@ async fn otlp_flag_controls_audit_tracing_without_disabling_persistence() {
             },
             ..AuditConfig::default()
         };
-        let handle = AuditAgent::spawn(
+        let logger = AuditAgent::spawn_logger(
             &mut runtime,
             config,
-            Some(storage),
+            Some(storage.clone()),
             "audit-export-regression".to_string(),
         )
         .await
@@ -99,13 +97,12 @@ async fn otlp_flag_controls_audit_tracing_without_disabling_persistence() {
             "audit-export-regression".to_string(),
         );
         let expected_id = event.id.clone();
-        handle.send(event).await;
-        tokio::time::timeout(Duration::from_secs(5), persisted.wait_for(Option::is_some))
+        logger.try_log(event).expect("admit audit event");
+        logger
+            .flush()
             .await
-            .expect("audit event reaches storage")
-            .expect("storage notification remains open");
-
-        let persisted_event = persisted.borrow().clone().expect("event was persisted");
+            .expect("complete persistence and tracing");
+        let persisted_event = storage.0.get().expect("event was persisted before flush");
         assert_eq!(persisted_event.id, expected_id);
         assert_eq!(persisted_event.sequence, 1);
         assert!(persisted_event.hash.is_some(), "persisted event is sealed");

@@ -100,6 +100,8 @@ pub mod error;
 pub mod health;
 pub mod ids;
 pub mod middleware;
+#[cfg(feature = "audit")]
+mod notifications;
 pub mod pool_health;
 pub mod reload;
 pub mod responses;

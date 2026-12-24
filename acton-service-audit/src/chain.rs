@@ -29,8 +29,7 @@
 //! as the chain tail ever is; anchoring the head externally is what bounds
 //! truncation, not the hash scheme.
 //!
-//! `AuditChain` is intentionally NOT `Send`/`Sync` — it is owned exclusively by
-//! the `AuditAgent` actor, which processes events sequentially.
+//! The audit actor owns each chain and sequences writes through its mailbox.
 
 use super::event::AuditEvent;
 use chrono::SubsecRound;
@@ -41,8 +40,7 @@ const HASH_V2_PREFIX: &str = "v2:";
 /// BLAKE3 hash chain state
 ///
 /// Maintains the running chain state (previous hash + sequence number).
-/// Owned by `AuditAgent` — not thread-safe by design, since actor message
-/// processing is inherently sequential.
+/// Each successful write advances the audit actor's persisted cursor.
 pub struct AuditChain {
     previous_hash: Option<String>,
     sequence: u64,

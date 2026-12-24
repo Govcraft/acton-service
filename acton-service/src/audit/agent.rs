@@ -1,12 +1,12 @@
-//! Audit agent (acton-reactive actor)
-//!
-//! The `AuditAgent` owns the BLAKE3 hash chain state and processes events
-//! sequentially, guaranteeing correct chain ordering. It persists events to
-//! the configured storage backend and dispatches to SIEM exporters.
+//! Ordered audit delivery. The Acton inbox bounds both startup buffering and
+//! steady-state writes. Each mutation completes its I/O before the next turn.
 
 use acton_reactive::prelude::*;
-use std::path::PathBuf;
-use std::sync::Arc;
+use futures::FutureExt;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use super::alert::AuditAlertHook;
 use super::alert_webhook::WebhookAlertHook;
@@ -14,785 +14,485 @@ use super::chain::AuditChain;
 use super::config::AuditConfig;
 use super::event::AuditEvent;
 use super::failure_tracker::FailureTracker;
+use super::logger::AuditLogger;
 use super::storage::AuditStorage;
 use super::syslog::SyslogSender;
+use crate::agents::IoContext;
+use crate::error::Error;
 
-/// Maximum number of events buffered while the hash chain initializes
-///
-/// Events emitted between `AuditAgent::spawn()` and the arrival of
-/// `ChainLoaded` are held here so they can be sealed in order once the chain
-/// exists. The cap bounds memory when storage never becomes ready; overflow is
-/// reported through the failure tracker rather than dropped silently.
 const MAX_PENDING_EVENTS: usize = 1024;
+const STORAGE_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const STORAGE_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STORAGE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
+const CLEANUP_BATCH_SIZE: usize = 10_000;
 
-/// State held by the audit agent actor
+/// Actor-local handoff between a completed I/O future and the next mutable
+/// turn. Acton requires owned handler futures. Only the actor holds this slot
+/// and no guard spans I/O or crosses the actor boundary.
 #[derive(Default)]
-pub struct AuditAgentState {
-    /// BLAKE3 hash chain state
-    pub chain: Option<AuditChain>,
-    /// Persistent storage backend (if a DB feature is active)
-    pub storage: Option<Arc<dyn AuditStorage>>,
-    /// Syslog sender (if configured)
-    pub syslog: Option<SyslogSender>,
-    /// Audit configuration
-    pub config: Option<AuditConfig>,
-    /// Storage failure tracker (if alerts are configured)
-    pub(crate) failure_tracker: Option<Arc<FailureTracker>>,
-    /// Events received before the chain was initialized, in arrival order
-    pub(crate) pending: Vec<AuditEvent>,
-    /// Channel to the sequential writer task that persists sealed events
-    pub(crate) writer: Option<tokio::sync::mpsc::UnboundedSender<AuditEvent>>,
-    /// Stops the periodic retention-cleanup ticker when the agent shuts down
-    pub(crate) cancel_token: Option<tokio_util::sync::CancellationToken>,
+struct Progress {
+    cursor: Mutex<Option<AuditChain>>,
+    first_failure: OnceLock<String>,
+    abort: runtime::sync::CancellationToken,
 }
 
-// Manual Debug impl since AuditChain and dyn AuditStorage don't impl Debug
-impl std::fmt::Debug for AuditAgentState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuditAgentState")
-            .field("chain", &self.chain.is_some())
-            .field("storage", &self.storage.is_some())
-            .field("syslog", &self.syslog.is_some())
-            .field("config", &self.config.is_some())
-            .field("failure_tracker", &self.failure_tracker.is_some())
-            .field("pending", &self.pending.len())
-            .finish()
+impl Progress {
+    fn take_cursor(&self) -> Option<AuditChain> {
+        self.cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn commit(&self, chain: AuditChain) {
+        *self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chain);
+    }
+
+    // A shutdown deadline can expire while storage is blocked. Cancel the
+    // active operation and skip the remaining queue before pools are released.
+    async fn run(&self, work: impl Future<Output = ()>, tracker: Option<&FailureTracker>) {
+        tokio::select! {
+            biased;
+            _ = self.abort.cancelled() => {}
+            result = AssertUnwindSafe(work).catch_unwind() => {
+                if result.is_err() {
+                    self.failed("Audit backend panicked".into(), tracker);
+                }
+            }
+        }
+    }
+
+    fn failed(&self, reason: String, tracker: Option<&FailureTracker>) {
+        tracing::error!(audit.severity = "ALERT", %reason, "Audit delivery failed");
+        if let Some(tracker) = tracker {
+            tracker.record_failure(&reason);
+        }
+        // A later successful write cannot repair an earlier lost event.
+        let _ = self.first_failure.set(reason);
     }
 }
 
-/// Internal message: chain state loaded from storage
-///
-/// Sent by the spawned task in `after_start` back to the agent.
-/// Must be Clone + Debug for ActonMessage.
-#[derive(Clone, Debug)]
-struct ChainLoaded {
-    previous_hash: Option<String>,
-    sequence: u64,
-    service_name: String,
+/// State held exclusively by the audit agent.
+#[derive(Default)]
+pub struct AuditAgentState {
+    /// Initial in-memory chain for services without persistent storage.
+    pub chain: Option<AuditChain>,
+    /// Persistent storage backend, if configured.
+    pub storage: Option<Arc<dyn AuditStorage>>,
+    /// Syslog destination, if configured.
+    pub syslog: Option<SyslogSender>,
+    /// Audit configuration.
+    pub config: Option<AuditConfig>,
+    failure_tracker: Option<Arc<FailureTracker>>,
+    progress: Arc<Progress>,
+    cleanup: Option<runtime::task::JoinHandle<()>>,
+    schedule: Option<ScheduledSend>,
+    io: IoContext,
 }
 
-/// Internal message: triggers periodic retention cleanup
+impl std::fmt::Debug for AuditAgentState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditAgentState")
+            .field("storage", &self.storage.is_some())
+            .field("syslog", &self.syslog.is_some())
+            .field("failed", &self.progress.first_failure.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A flush is a mutable turn so all previous writes and exports have completed.
+#[derive(Clone, Debug)]
+pub(super) struct FlushAudit;
+
+impl Request for FlushAudit {
+    type Response = FlushResult;
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FlushResult {
+    pub(super) failure: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct CleanupTrigger;
 
-/// Batch size for archival + purge operations
-const CLEANUP_BATCH_SIZE: usize = 10_000;
-
-/// Audit agent that manages the immutable audit trail
-///
-/// Follows the same actor pattern as `DatabasePoolAgent`, `RedisPoolAgent`, etc.
-/// Spawned during `ServiceBuilder::build()` alongside other pool agents.
+/// Audit agent that owns the chain and serializes its storage operations.
 pub struct AuditAgent;
 
 impl AuditAgent {
-    /// Spawn the audit agent
-    ///
-    /// The agent loads chain state from storage (if available) in `after_start`,
-    /// then processes `AuditEvent` messages sequentially.
+    /// Start an audit actor. A bounded inbox accepts events while Acton awaits
+    /// chain initialization. A storage read failure never implies an empty log.
     pub async fn spawn(
         runtime: &mut ActorRuntime,
         config: AuditConfig,
         storage: Option<Arc<dyn AuditStorage>>,
         service_name: String,
     ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<AuditAgentState>();
+        Ok(Self::spawn_logger(runtime, config, storage, service_name)
+            .await?
+            .handle)
+    }
 
-        // Set up syslog sender if configured
-        let syslog = if config.syslog.transport != "none" {
-            match SyslogSender::new(&config.syslog) {
-                Ok(sender) => Some(sender),
-                Err(e) => {
-                    tracing::warn!("Failed to initialize syslog sender: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+    /// Start the actor together with its logger so admission and storage
+    /// share failure tracking and a shutdown deadline.
+    pub async fn spawn_logger(
+        runtime: &mut ActorRuntime,
+        config: AuditConfig,
+        storage: Option<Arc<dyn AuditStorage>>,
+        service_name: String,
+    ) -> anyhow::Result<AuditLogger> {
+        Self::spawn_with_pool(runtime, config, storage, service_name, None).await
+    }
 
-        // Save retention config before moving config into agent model
-        let retention_days = config.retention_days;
-        let cleanup_interval_hours = config.cleanup_interval_hours;
-        #[cfg(feature = "observability")]
-        let otlp_logs_enabled = config.otlp_logs_enabled;
-
-        // Set up failure tracker if alert hooks are configured
-        let failure_tracker = if let Some(ref alert_config) = config.alerts {
-            if alert_config.enabled {
-                let mut hooks: Vec<Arc<dyn AuditAlertHook>> = Vec::new();
-                for wh in &alert_config.webhooks {
-                    hooks.push(Arc::new(WebhookAlertHook::new(
-                        wh.url.clone(),
-                        std::time::Duration::from_secs(wh.timeout_secs),
-                        wh.headers.clone(),
-                    )));
-                }
-                Some(Arc::new(FailureTracker::new(
-                    hooks,
-                    alert_config.threshold_secs,
-                    alert_config.cooldown_secs,
-                    alert_config.notify_recovery,
-                    service_name.clone(),
-                )))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        agent.model.config = Some(config);
-        agent.model.storage = storage;
+    pub(crate) async fn spawn_with_pool(
+        runtime: &mut ActorRuntime,
+        config: AuditConfig,
+        storage: Option<Arc<dyn AuditStorage>>,
+        service_name: String,
+        pool: Option<ActorHandle>,
+    ) -> anyhow::Result<AuditLogger> {
+        let interval = config
+            .retention_days
+            .map(|days| {
+                retention_cutoff(chrono::Utc::now(), days)?;
+                Interval::from_secs(u64::from(config.cleanup_interval_hours) * 3600).ok_or_else(
+                    || Error::Internal("Audit cleanup_interval_hours must be positive".into()),
+                )
+            })
+            .transpose()?;
+        let syslog = (config.syslog.transport != "none")
+            .then(|| SyslogSender::new(&config.syslog))
+            .transpose()?;
+        let actor_config =
+            ActorConfig::new_with_name("audit")?.with_inbox_capacity(MAX_PENDING_EVENTS);
+        let mut agent = runtime.new_actor_with_config::<AuditAgentState>(actor_config);
+        agent.model.io = IoContext::capture();
         agent.model.syslog = syslog;
-        agent.model.failure_tracker = failure_tracker;
-        agent.model.cancel_token = Some(tokio_util::sync::CancellationToken::new());
-        agent.model.writer = Some(spawn_writer_task(
-            agent.model.storage.clone(),
-            agent.model.syslog.clone(),
-            agent.model.failure_tracker.clone(),
-            #[cfg(feature = "observability")]
-            otlp_logs_enabled,
-        ));
+        agent.model.failure_tracker = failure_tracker(&config, &service_name);
+        agent.model.config = Some(config.clone());
+        agent.model.storage = storage;
+        if agent.model.storage.is_none() {
+            agent.model.chain = Some(AuditChain::new(service_name.clone()));
+        }
 
-        // Clone values needed for after_start closure
-        let storage_for_start = agent.model.storage.clone();
-        let service_name_for_start = service_name.clone();
-
-        // Handle chain initialization (sent from after_start task)
-        agent.mutate_on::<ChainLoaded>(|agent, envelope| {
-            let msg = envelope.message().clone();
-            let chain = if let Some(ref hash) = msg.previous_hash {
-                AuditChain::resume(msg.service_name, hash.clone(), msg.sequence)
-            } else {
-                AuditChain::new(msg.service_name)
-            };
-            agent.model.chain = Some(chain);
-            tracing::info!("Audit chain initialized at sequence {}", msg.sequence);
-
-            // Drain events that arrived before the chain existed, in arrival
-            // order, so they are sealed ahead of anything received later.
-            let pending = std::mem::take(&mut agent.model.pending);
-            if !pending.is_empty() {
-                tracing::info!(
-                    "Sealing {} audit event(s) buffered during chain initialization",
-                    pending.len()
-                );
-            }
-            for event in pending {
-                seal_and_dispatch(&mut agent.model, event);
-            }
-
-            Reply::ready()
-        });
-
-        // Handle incoming audit events
-        agent.mutate_on::<AuditEvent>(|agent, envelope| {
-            let event = envelope.message().clone();
-
-            if agent.model.chain.is_none() {
-                buffer_pending_event(&mut agent.model, event);
-            } else {
-                seal_and_dispatch(&mut agent.model, event);
-            }
-
-            Reply::ready()
-        });
-
-        // Handle retention cleanup triggers
-        //
-        // `mutate_on` keeps cleanups serialized: a cycle archives and purges in
-        // batches, and two overlapping cycles would compete over the same rows.
-        // The inline await that `mutate_on` gives its future is what enforces
-        // that, and it also means shutdown drains a cleanup in progress rather
-        // than abandoning it half-done.
-        agent.mutate_on::<CleanupTrigger>(|agent, _envelope| {
-            let config = agent.model.config.clone();
-            let storage = agent.model.storage.clone();
-
+        let name = service_name.clone();
+        agent.after_start(move |actor| {
+            let pool = pool.clone();
+            let store = actor.model.storage.clone();
+            let io = actor.model.io.clone();
+            let progress = actor.model.progress.clone();
+            let tracker = actor.model.failure_tracker.clone();
+            let name = name.clone();
             Reply::pending(async move {
-                // Spawned only to cross the `Sync` boundary: `AuditStorage`'s
-                // `#[async_trait]` futures are `Send` but not `Sync`, and
-                // handler futures must be both. The `JoinHandle` is `Sync`, and
-                // awaiting it keeps the work inside the actor's lifecycle.
-                let _ = tokio::spawn(async move {
-                    if let (Some(config), Some(storage)) = (config, storage) {
-                        if let Err(e) = run_cleanup(&config, storage.as_ref()).await {
-                            tracing::error!("Audit retention cleanup failed: {}", e);
-                        }
+                let Some(store) = store else {
+                    return;
+                };
+                let initialize = async {
+                    match initial_chain(store.as_ref(), &name, pool.as_ref()).await {
+                        Ok(chain) => progress.commit(chain),
+                        Err(error) => progress.failed(error.to_string(), tracker.as_deref()),
                     }
-                })
-                .await;
+                };
+                io.run(progress.run(initialize, tracker.as_deref())).await;
             })
         });
 
-        // Load chain state from storage on startup.
-        //
-        // Every branch below ends in a `ChainLoaded` send — including storage
-        // errors and readiness timeouts, which fall back to a fresh chain — so
-        // events buffered in the meantime are always drained rather than
-        // stranded.
-        agent.after_start(move |agent| {
-            let storage = storage_for_start.clone();
-            let service_name = service_name_for_start.clone();
-            let self_handle = agent.handle().clone();
-
-            tokio::spawn(async move {
-                let (previous_hash, sequence) = if let Some(ref store) = storage {
-                    // Pool agents connect asynchronously, so lazily-resolved storage
-                    // is typically not ready yet. Starting the chain at sequence 0
-                    // while the backend already holds events would fork the chain and
-                    // collide with the stored sequence, so wait for the pool.
-                    wait_for_storage(store.as_ref()).await;
-
-                    match store.latest().await {
-                        Ok(Some(event)) => {
-                            tracing::info!(
-                                "Resuming audit chain at sequence {} for {}",
-                                event.sequence,
-                                service_name
-                            );
-                            (event.hash, event.sequence)
-                        }
-                        Ok(None) => {
-                            tracing::info!("Starting new audit chain for {}", service_name);
-                            (None, 0)
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "Failed to load audit chain state: {}. Starting fresh.",
-                                e
-                            );
-                            (None, 0)
-                        }
-                    }
-                } else {
-                    tracing::info!(
-                        "No audit storage configured, starting in-memory chain for {}",
-                        service_name
-                    );
-                    (None, 0)
-                };
-
-                self_handle
-                    .send(ChainLoaded {
-                        previous_hash,
-                        sequence,
-                        service_name,
-                    })
+        let delivery = Arc::new(Delivery {
+            service_name: service_name.clone(),
+            storage: agent.model.storage.clone(),
+            syslog: agent.model.syslog.clone(),
+            tracker: agent.model.failure_tracker.clone(),
+            progress: agent.model.progress.clone(),
+            #[cfg(feature = "observability")]
+            otlp: config.otlp_logs_enabled,
+        });
+        agent.mutate_on::<AuditEvent>(move |actor, envelope| {
+            let state = &mut actor.model;
+            let event = envelope.message().clone();
+            let chain = state.chain.take().or_else(|| state.progress.take_cursor());
+            let delivery = delivery.clone();
+            let io = state.io.clone();
+            Reply::pending(async move {
+                let write = delivery.write(chain, event);
+                io.run(delivery.progress.run(write, delivery.tracker.as_deref()))
                     .await;
-            });
-
-            Reply::ready()
+            })
         });
 
-        // Stop the retention ticker before the actor goes away.
-        agent.before_stop(|agent| {
-            if let Some(ref token) = agent.model.cancel_token {
-                token.cancel();
+        agent.mutate_on::<FlushAudit>(|actor, envelope| {
+            let response = FlushResult {
+                failure: actor.model.progress.first_failure.get().cloned(),
+            };
+            let reply = envelope.reply_envelope();
+            Reply::pending(async move { reply.send(response).await })
+        });
+
+        if let Some(interval) = interval.filter(|_| agent.model.storage.is_some()) {
+            configure_retention(&mut agent, interval);
+        }
+
+        agent.after_stop(|actor| {
+            // The actor tracker joins cancelled work before stop() completes.
+            if let Some(task) = &actor.model.cleanup {
+                task.abort();
             }
-            Reply::ready()
+            let tracker = actor.model.failure_tracker.clone();
+            let io = actor.model.io.clone();
+            Reply::pending(async move {
+                if let Some(tracker) = tracker {
+                    io.run(tracker.shutdown()).await;
+                }
+            })
         });
 
-        let cleanup_token = agent.model.cancel_token.clone();
-        let handle = agent.start().await;
-
-        // Start periodic cleanup if retention is configured
-        if retention_days.is_some() {
-            let cleanup_handle = handle.clone();
-            let interval_hours = cleanup_interval_hours;
-            tokio::spawn(async move {
-                let period = std::time::Duration::from_secs(interval_hours as u64 * 3600);
-                let mut ticker = tokio::time::interval(period);
-                // Skip the first immediate tick
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        biased;
-
-                        // Without this branch the ticker outlives shutdown,
-                        // holding a handle to a stopped actor forever.
-                        () = async {
-                            if let Some(ref token) = cleanup_token {
-                                token.cancelled().await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        } => {
-                            tracing::debug!("Audit retention ticker stopped");
-                            break;
-                        }
-
-                        _ = ticker.tick() => {
-                            tracing::debug!("Triggering audit retention cleanup");
-                            cleanup_handle.send(CleanupTrigger).await;
-                        }
-                    }
-                }
-            });
-        }
-
-        Ok(handle)
+        let tracker = agent.model.failure_tracker.clone();
+        let abort = agent.model.progress.abort.clone();
+        Ok(AuditLogger::for_agent(
+            agent.start().await,
+            service_name,
+            config,
+            tracker,
+            abort,
+        ))
     }
 }
 
-/// Buffer an event received before the hash chain was initialized
-///
-/// Overflow policy: once [`MAX_PENDING_EVENTS`] events are buffered the
-/// *incoming* (newest) event is dropped, preserving the oldest events and
-/// therefore the earliest part of the chain. The drop is reported through the
-/// failure tracker, so it participates in the same threshold/cooldown alerting
-/// used for storage append failures instead of vanishing silently.
-fn buffer_pending_event(state: &mut AuditAgentState, event: AuditEvent) {
-    if state.pending.len() >= MAX_PENDING_EVENTS {
-        let reason = format!(
-            "audit chain not initialized and pending buffer is full ({MAX_PENDING_EVENTS} events); \
-             dropped event {:?}",
-            event.kind
-        );
-        tracing::error!(
-            audit.severity = "ALERT",
-            pending = MAX_PENDING_EVENTS,
-            "{}",
-            reason
-        );
-        if let Some(ref tracker) = state.failure_tracker {
-            tracker.record_failure(&reason);
-        }
-        return;
-    }
-
-    state.pending.push(event);
+fn failure_tracker(config: &AuditConfig, service_name: &str) -> Option<Arc<FailureTracker>> {
+    let settings = config.alerts.as_ref().filter(|settings| settings.enabled)?;
+    let hooks = settings
+        .webhooks
+        .iter()
+        .map(|webhook| {
+            Arc::new(WebhookAlertHook::new(
+                webhook.url.clone(),
+                Duration::from_secs(webhook.timeout_secs),
+                webhook.headers.clone(),
+            )) as Arc<dyn AuditAlertHook>
+        })
+        .collect();
+    Some(Arc::new(FailureTracker::new(
+        hooks,
+        settings.threshold_secs,
+        settings.cooldown_secs,
+        settings.notify_recovery,
+        service_name.to_owned(),
+    )))
 }
 
-/// Seal an event with the hash chain and hand it to the writer task
-///
-/// The writer task persists sequentially, so chain order is also write order.
-fn seal_and_dispatch(state: &mut AuditAgentState, event: AuditEvent) {
-    let Some(chain) = state.chain.as_mut() else {
-        // Unreachable in practice: callers check the chain first.
-        buffer_pending_event(state, event);
-        return;
-    };
-
-    let sealed = chain.seal(event);
-
-    let Some(ref writer) = state.writer else {
-        tracing::error!("Audit writer task missing, event not persisted");
-        return;
-    };
-
-    if writer.send(sealed).is_err() {
-        let reason = "audit writer task terminated; event not persisted".to_string();
-        tracing::error!(audit.severity = "ALERT", "{}", reason);
-        if let Some(ref tracker) = state.failure_tracker {
-            tracker.record_failure(&reason);
+/// Storage can still be connecting. The outer deadline covers both resolution
+/// and the head query, including futures that never return.
+async fn initial_chain(
+    store: &dyn AuditStorage,
+    service: &str,
+    pool: Option<&ActorHandle>,
+) -> Result<AuditChain, Error> {
+    use crate::agents::{HealthStatus, WaitForPoolReady};
+    runtime::time::timeout(STORAGE_READY_TIMEOUT, async {
+        if let Some(pool) = pool {
+            // The pool publishes its client before answering. A terminal dial
+            // failure cannot be repaired by repeatedly reading the empty slot.
+            let health = pool
+                .ask_with_timeout(WaitForPoolReady, STORAGE_READY_TIMEOUT)
+                .await
+                .map_err(|e| Error::Internal(format!("Audit pool readiness failed: {e}")))?;
+            if health.status != HealthStatus::Healthy {
+                return Err(Error::Internal(format!(
+                    "Audit pool {} failed: {}",
+                    health.name, health.message
+                )));
+            }
+            store.ensure_ready().await?;
+        } else {
+            // Application-supplied storage has no Acton readiness protocol.
+            // Preserve its existing bounded retry contract.
+            while let Err(error) = store.ensure_ready().await {
+                tracing::debug!(%error, "Waiting for audit storage");
+                runtime::time::sleep(STORAGE_READY_POLL_INTERVAL).await;
+            }
         }
+        load_chain(store, service).await
+    })
+    .await
+    .map_err(|_| Error::Internal("Timed out loading the audit chain".into()))?
+}
+
+async fn load_chain(store: &dyn AuditStorage, service: &str) -> Result<AuditChain, Error> {
+    match store.latest().await? {
+        Some(event) => {
+            let hash = event.hash.filter(|hash| !hash.is_empty()).ok_or_else(|| {
+                Error::Internal("Latest stored audit event has no chain hash".into())
+            })?;
+            Ok(AuditChain::resume(service.to_owned(), hash, event.sequence))
+        }
+        None => Ok(AuditChain::new(service.to_owned())),
     }
 }
 
-/// Spawn the task that persists and exports sealed events in order
-///
-/// Persistence runs on a single task fed by an unbounded channel, so events are
-/// written in the exact order the chain sealed them. Events buffered during
-/// chain initialization are enqueued first and therefore land first.
-fn spawn_writer_task(
+struct Delivery {
+    service_name: String,
     storage: Option<Arc<dyn AuditStorage>>,
     syslog: Option<SyslogSender>,
     tracker: Option<Arc<FailureTracker>>,
-    #[cfg(feature = "observability")] otlp_logs_enabled: bool,
-) -> tokio::sync::mpsc::UnboundedSender<AuditEvent> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AuditEvent>();
-
-    tokio::spawn(async move {
-        while let Some(sealed_event) = rx.recv().await {
-            // Persist to storage
-            if let Some(ref store) = storage {
-                match store.append(&sealed_event).await {
-                    Ok(()) => {
-                        if let Some(ref t) = tracker {
-                            t.record_success();
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to persist audit event: {}", e);
-                        if let Some(ref t) = tracker {
-                            t.record_failure(&e.to_string());
-                        }
-                    }
-                }
-            }
-
-            // Send to syslog
-            if let Some(ref sender) = syslog {
-                if let Err(e) = sender.send(&sealed_event).await {
-                    tracing::warn!("Failed to send audit event to syslog: {}", e);
-                }
-            }
-
-            // OTLP export (when observability feature is active)
-            #[cfg(feature = "observability")]
-            if otlp_logs_enabled {
-                super::otlp::emit_audit_log(&sealed_event);
-            }
-        }
-    });
-
-    tx
+    progress: Arc<Progress>,
+    #[cfg(feature = "observability")]
+    otlp: bool,
 }
 
-/// Longest the agent waits for a connection pool before giving up on chain resumption
-const STORAGE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Interval between storage readiness polls
-const STORAGE_READY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Poll storage until it is usable, bounded by [`STORAGE_READY_TIMEOUT`].
-///
-/// Backends constructed from an already-connected client return immediately.
-/// Lazily-resolved backends become ready once their pool agent finishes
-/// connecting. On timeout this logs an error and returns; the caller then starts
-/// a fresh chain, which is the pre-existing behaviour for unreachable storage.
-async fn wait_for_storage(storage: &dyn AuditStorage) {
-    let deadline = tokio::time::Instant::now() + STORAGE_READY_TIMEOUT;
-
-    loop {
-        let last_error = match storage.ensure_ready().await {
-            Ok(()) => return,
-            Err(e) => e,
+impl Delivery {
+    async fn persist(
+        &self,
+        chain: Option<AuditChain>,
+        event: AuditEvent,
+    ) -> Result<AuditEvent, Error> {
+        let mut chain = match (chain, self.storage.as_deref()) {
+            (Some(chain), _) => chain,
+            // An append may have succeeded remotely even if its acknowledgement
+            // failed. Read the authoritative head again before assigning a sequence.
+            (None, Some(store)) => {
+                store.ensure_ready().await?;
+                load_chain(store, &self.service_name).await?
+            }
+            (None, None) => return Err(Error::Internal("Missing in-memory audit chain".into())),
         };
+        let sealed = chain.seal(event);
+        if let Some(store) = &self.storage {
+            store.append(&sealed).await?;
+        }
+        self.progress.commit(chain);
+        Ok(sealed)
+    }
 
-        if tokio::time::Instant::now() >= deadline {
-            tracing::error!(
-                "Audit storage not ready after {:?}: {}. Starting a fresh in-memory chain; \
-                 persisted events will not be resumed and sequence numbers may collide.",
-                STORAGE_READY_TIMEOUT,
-                last_error
-            );
+    async fn write(&self, chain: Option<AuditChain>, event: AuditEvent) {
+        let result = runtime::time::timeout(STORAGE_WRITE_TIMEOUT, self.persist(chain, event))
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Internal(
+                    "Timed out persisting an audit event".into(),
+                ))
+            });
+        let sealed = match result {
+            Ok(event) => event,
+            Err(error) => {
+                self.progress
+                    .failed(error.to_string(), self.tracker.as_deref());
+                return;
+            }
+        };
+        if let Some(tracker) = &self.tracker {
+            tracker.record_success();
+        }
+        if let Some(sender) = &self.syslog {
+            match runtime::time::timeout(EXPORT_TIMEOUT, sender.send(&sealed)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self
+                    .progress
+                    .failed(format!("Audit syslog delivery failed: {error}"), None),
+                Err(_) => self
+                    .progress
+                    .failed("Audit syslog delivery timed out".into(), None),
+            }
+        }
+        #[cfg(feature = "observability")]
+        if self.otlp {
+            super::otlp::emit_audit_log(&sealed);
+        }
+    }
+}
+
+fn configure_retention(agent: &mut ManagedActor<Idle, AuditAgentState>, interval: Interval) {
+    agent.model.schedule = Some(agent.handle().send_every(
+        CleanupTrigger,
+        interval,
+        Cadence::FixedDelay,
+    ));
+    agent.mutate_on_sync::<CleanupTrigger>(|actor, _| {
+        if actor
+            .model
+            .cleanup
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            || actor
+                .model
+                .schedule
+                .as_ref()
+                .is_none_or(|schedule| schedule.is_settled())
+        {
             return;
         }
-
-        tokio::time::sleep(STORAGE_READY_POLL_INTERVAL).await;
-    }
+        let (Some(config), Some(storage)) =
+            (actor.model.config.clone(), actor.model.storage.clone())
+        else {
+            return;
+        };
+        let io = actor.model.io.clone();
+        let tracker = actor.handle().tracker();
+        actor.model.cleanup = Some(tracker.spawn(async move {
+            if let Err(error) = io.run(run_cleanup(&config, storage.as_ref())).await {
+                tracing::error!(%error, "Audit retention cleanup failed");
+            }
+        }));
+    });
+    agent.before_stop(|actor| {
+        if let Some(schedule) = &actor.model.schedule {
+            schedule.cancel();
+        }
+        Reply::ready()
+    });
 }
 
-/// Run a single retention cleanup cycle
-async fn run_cleanup(
-    config: &AuditConfig,
-    storage: &dyn AuditStorage,
-) -> Result<(), crate::error::Error> {
-    let retention_days = match config.retention_days {
-        Some(days) => days,
-        None => return Ok(()),
+fn retention_cutoff(
+    now: chrono::DateTime<chrono::Utc>,
+    days: u32,
+) -> Result<chrono::DateTime<chrono::Utc>, Error> {
+    chrono::Duration::try_days(i64::from(days))
+        .and_then(|period| now.checked_sub_signed(period))
+        .ok_or_else(|| {
+            Error::Internal("Audit retention_days exceeds the supported date range".into())
+        })
+}
+
+async fn run_cleanup(config: &AuditConfig, storage: &dyn AuditStorage) -> Result<(), Error> {
+    let Some(days) = config.retention_days else {
+        return Ok(());
     };
-
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
-    let archive_dir = config.archive_path.as_ref().map(PathBuf::from);
-    let mut total_purged: u64 = 0;
-
+    let cutoff = retention_cutoff(chrono::Utc::now(), days)?;
+    let mut previous = None;
     loop {
         let events = storage.query_before(cutoff, CLEANUP_BATCH_SIZE).await?;
-        if events.is_empty() {
+        let Some(first) = events.first() else {
             break;
+        };
+        if events.len() > CLEANUP_BATCH_SIZE || events.iter().any(|e| e.timestamp >= cutoff) {
+            return Err(Error::Internal("Invalid audit retention batch".into()));
         }
-
-        let batch_count = events.len();
-
-        // Archive if configured — abort this cycle if archival fails
-        if let Some(ref dir) = archive_dir {
-            super::archive::archive_events(&events, dir).await?;
+        if previous.as_ref() == Some(&first.id) {
+            return Err(Error::Internal("Audit purge made no progress".into()));
         }
-
-        // Purge the batch
-        let purged = storage.purge_before(cutoff).await?;
-        total_purged += purged;
-
+        previous = Some(first.id.clone());
+        if let Some(directory) = &config.archive_path {
+            super::archive::archive_retention_batch(&events, std::path::Path::new(directory))
+                .await?;
+        }
+        let ids = events
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>();
+        let purged = storage.purge_batch(&ids).await?;
         tracing::info!(
-            "Audit cleanup: purged {} events (batch had {})",
             purged,
-            batch_count
+            selected = ids.len(),
+            "Audit retention batch complete"
         );
-
-        // If we got fewer than the batch size, we're done
-        if batch_count < CLEANUP_BATCH_SIZE {
+        if events.len() < CLEANUP_BATCH_SIZE {
             break;
         }
     }
-
-    if total_purged > 0 {
-        tracing::info!(
-            "Audit retention cleanup complete: purged {} total events older than {} days",
-            total_purged,
-            retention_days
-        );
-    }
-
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-
-    use super::*;
-    use crate::audit::alert::{AuditAlertEvent, AuditAlertHook};
-    use crate::audit::config::SyslogConfig;
-    use crate::audit::event::{AuditEventKind, AuditSeverity};
-    use crate::error::Error;
-
-    /// Storage that records appended events, and reports readiness only after a
-    /// delay so events can be emitted while the chain is still initializing.
-    ///
-    /// Publishes its append count on a `watch` channel. Persistence runs on the
-    /// writer task, downstream of the agent's mailbox, so no `ask` on the agent
-    /// can prove an event reached storage — the storage itself has to say so.
-    /// That is what lets these tests wait on a condition instead of a duration.
-    struct SlowCapturingStorage {
-        events: Mutex<Vec<AuditEvent>>,
-        ready_after: tokio::time::Instant,
-        appended: tokio::sync::watch::Sender<usize>,
-    }
-
-    impl SlowCapturingStorage {
-        fn new(delay: Duration) -> Self {
-            Self {
-                events: Mutex::new(Vec::new()),
-                ready_after: tokio::time::Instant::now() + delay,
-                appended: tokio::sync::watch::Sender::new(0),
-            }
-        }
-
-        fn kinds(&self) -> Vec<AuditEventKind> {
-            self.events
-                .lock()
-                .expect("events lock")
-                .iter()
-                .map(|e| e.kind.clone())
-                .collect()
-        }
-
-        fn sequences(&self) -> Vec<u64> {
-            self.events
-                .lock()
-                .expect("events lock")
-                .iter()
-                .map(|e| e.sequence)
-                .collect()
-        }
-
-        /// Resolves once at least `count` events have been persisted.
-        async fn wait_for_appends(&self, count: usize) {
-            let mut rx = self.appended.subscribe();
-            rx.wait_for(|appended| *appended >= count)
-                .await
-                .expect("sender is owned by this storage and outlives the wait");
-        }
-    }
-
-    #[async_trait]
-    impl AuditStorage for SlowCapturingStorage {
-        async fn append(&self, event: &AuditEvent) -> Result<(), Error> {
-            let appended = {
-                let mut events = self.events.lock().expect("events lock");
-                events.push(event.clone());
-                events.len()
-            };
-            self.appended.send_replace(appended);
-            Ok(())
-        }
-
-        async fn latest(&self) -> Result<Option<AuditEvent>, Error> {
-            Ok(None)
-        }
-
-        async fn query_range(
-            &self,
-            _from: chrono::DateTime<chrono::Utc>,
-            _to: chrono::DateTime<chrono::Utc>,
-            _limit: usize,
-        ) -> Result<Vec<AuditEvent>, Error> {
-            Ok(Vec::new())
-        }
-
-        async fn verify_chain(&self, _from_sequence: u64) -> Result<Option<u64>, Error> {
-            Ok(None)
-        }
-
-        async fn ensure_ready(&self) -> Result<(), Error> {
-            if tokio::time::Instant::now() >= self.ready_after {
-                Ok(())
-            } else {
-                Err(Error::Internal("pool still connecting".to_string()))
-            }
-        }
-    }
-
-    fn test_config() -> AuditConfig {
-        AuditConfig {
-            syslog: SyslogConfig {
-                transport: "none".to_string(),
-                ..SyslogConfig::default()
-            },
-            ..AuditConfig::default()
-        }
-    }
-
-    fn custom_event(name: &str) -> AuditEvent {
-        AuditEvent::new(
-            AuditEventKind::Custom(name.to_string()),
-            AuditSeverity::Informational,
-            "test-svc".to_string(),
-        )
-    }
-
-    /// Events emitted before chain init are persisted, in emission order.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn events_before_chain_init_are_buffered_and_ordered() {
-        let mut runtime = ActonApp::launch_async().await;
-        let storage = Arc::new(SlowCapturingStorage::new(Duration::from_millis(400)));
-
-        let handle = AuditAgent::spawn(
-            &mut runtime,
-            test_config(),
-            Some(storage.clone() as Arc<dyn AuditStorage>),
-            "test-svc".to_string(),
-        )
-        .await
-        .expect("spawn audit agent");
-
-        // Emit immediately — the chain cannot possibly be initialized yet.
-        let expected: Vec<String> = (0..10).map(|i| format!("early.{i}")).collect();
-        for name in &expected {
-            handle.send(custom_event(name)).await;
-        }
-
-        // Wait for the drain to complete.
-        storage.wait_for_appends(expected.len()).await;
-
-        let kinds = storage.kinds();
-        let names: Vec<String> = kinds
-            .iter()
-            .map(|k| match k {
-                AuditEventKind::Custom(n) => n.clone(),
-                other => panic!("unexpected kind {other:?}"),
-            })
-            .collect();
-        assert_eq!(names, expected, "all early events persisted in order");
-
-        // Sequence numbers must be contiguous from the chain start.
-        assert_eq!(
-            storage.sequences(),
-            (1..=expected.len() as u64).collect::<Vec<_>>()
-        );
-    }
-
-    /// Events emitted after chain init are sealed after buffered ones.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn buffered_events_precede_later_events() {
-        let mut runtime = ActonApp::launch_async().await;
-        let storage = Arc::new(SlowCapturingStorage::new(Duration::from_millis(300)));
-
-        let handle = AuditAgent::spawn(
-            &mut runtime,
-            test_config(),
-            Some(storage.clone() as Arc<dyn AuditStorage>),
-            "test-svc".to_string(),
-        )
-        .await
-        .expect("spawn audit agent");
-
-        handle.send(custom_event("early")).await;
-
-        // The early event reaching storage is proof the chain initialized and
-        // the buffer drained — a stronger and faster signal than waiting out a
-        // duration chosen to be "surely long enough".
-        storage.wait_for_appends(1).await;
-        handle.send(custom_event("late")).await;
-
-        storage.wait_for_appends(2).await;
-
-        let names: Vec<String> = storage
-            .kinds()
-            .iter()
-            .map(|k| match k {
-                AuditEventKind::Custom(n) => n.clone(),
-                other => panic!("unexpected kind {other:?}"),
-            })
-            .collect();
-        assert_eq!(names, vec!["early".to_string(), "late".to_string()]);
-    }
-
-    /// Alert hook that counts storage-unreachable alerts.
-    ///
-    /// Publishes the count so a test can wait for the alert rather than sleep;
-    /// hooks are dispatched off the caller's task, so returning from
-    /// `buffer_pending_event` says nothing about the hook having run.
-    struct CountingHook {
-        alerts: AtomicU64,
-        fired: tokio::sync::watch::Sender<u64>,
-    }
-
-    impl CountingHook {
-        fn new() -> Self {
-            Self {
-                alerts: AtomicU64::new(0),
-                fired: tokio::sync::watch::Sender::new(0),
-            }
-        }
-
-        async fn wait_for_alerts(&self, count: u64) {
-            let mut rx = self.fired.subscribe();
-            rx.wait_for(|fired| *fired >= count)
-                .await
-                .expect("sender is owned by this hook and outlives the wait");
-        }
-    }
-
-    #[async_trait]
-    impl AuditAlertHook for CountingHook {
-        async fn on_alert(&self, event: AuditAlertEvent) {
-            if matches!(event, AuditAlertEvent::StorageUnreachable { .. }) {
-                let seen = self.alerts.fetch_add(1, Ordering::SeqCst) + 1;
-                self.fired.send_replace(seen);
-            }
-        }
-    }
-
-    /// Overflow drops the newest event and reports it to the failure tracker.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_overflow_reports_to_failure_tracker() {
-        let hook = Arc::new(CountingHook::new());
-        let tracker = Arc::new(FailureTracker::new(
-            vec![hook.clone()],
-            0, // alert immediately
-            3600,
-            true,
-            "test-svc".to_string(),
-        ));
-
-        let mut state = AuditAgentState {
-            failure_tracker: Some(tracker),
-            ..AuditAgentState::default()
-        };
-
-        for i in 0..MAX_PENDING_EVENTS {
-            buffer_pending_event(&mut state, custom_event(&format!("e{i}")));
-        }
-        assert_eq!(state.pending.len(), MAX_PENDING_EVENTS);
-
-        buffer_pending_event(&mut state, custom_event("overflow"));
-
-        // Newest is dropped; the oldest buffered events are preserved.
-        assert_eq!(state.pending.len(), MAX_PENDING_EVENTS);
-        assert_eq!(
-            state.pending[0].kind,
-            AuditEventKind::Custom("e0".to_string())
-        );
-
-        hook.wait_for_alerts(1).await;
-        assert_eq!(hook.alerts.load(Ordering::SeqCst), 1);
-    }
-}
+mod tests;

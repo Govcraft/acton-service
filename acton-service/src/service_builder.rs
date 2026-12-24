@@ -1179,23 +1179,17 @@ where
                             }
 
                             if let Some(ref mut runtime) = self.agent_runtime {
-                                let logger_config = audit_config.clone();
-                                match crate::audit::AuditAgent::spawn(
+                                match crate::audit::AuditAgent::spawn_logger(
                                     runtime,
                                     audit_config,
                                     storage.clone(),
-                                    service_name.clone(),
+                                    service_name,
                                 )
                                 .await
                                 {
-                                    Ok(handle) => {
+                                    Ok(logger) => {
                                         active_audit_storage = storage;
-                                        tracing::info!("Audit agent spawned");
-                                        Some(crate::audit::AuditLogger::new(
-                                            handle,
-                                            service_name,
-                                            logger_config,
-                                        ))
+                                        Some(logger)
                                     }
                                     Err(e) => {
                                         tracing::error!("Failed to spawn audit agent: {}", e);
@@ -3472,6 +3466,12 @@ where
             supervisor.drain().await;
             tracing::info!("Server shutdown complete");
 
+            #[cfg(feature = "audit")]
+            if let Some(logger) = service.state.audit_logger() {
+                if let Err(error) = logger.shutdown().await {
+                    supervisor.record(error.to_string());
+                }
+            }
             if let Some(mut runtime) = service.agent_runtime.take() {
                 tracing::info!("Shutting down agent runtime...");
                 if let Err(e) = runtime.shutdown_all().await {
@@ -3491,6 +3491,12 @@ where
             return supervisor.finish();
         }
 
+        #[cfg(feature = "audit")]
+        if let Some(logger) = service.state.audit_logger() {
+            if let Err(error) = logger.shutdown().await {
+                supervisor.record(error.to_string());
+            }
+        }
         if let Some(mut runtime) = service.agent_runtime.take() {
             tracing::info!("Shutting down agent runtime...");
             if let Err(e) = runtime.shutdown_all().await {
