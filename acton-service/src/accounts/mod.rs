@@ -43,7 +43,7 @@ pub struct AccountService {
     storage: Arc<dyn AccountStorage>,
     hasher: PasswordHasher,
     config: AccountsConfig,
-    notifications: Vec<Arc<dyn AccountNotification>>,
+    notifications: Vec<crate::notifications::Notification<AccountEvent>>,
 }
 
 impl AccountService {
@@ -62,16 +62,26 @@ impl AccountService {
     }
 
     /// Register a notification handler
+    /// Each handler receives events in order, with space for 64 pending events.
+    /// A full queue skips the newest event and logs a warning.
     pub fn with_notification(mut self, handler: Arc<dyn AccountNotification>) -> Self {
-        self.notifications.push(handler);
+        self.notifications
+            .push(crate::notifications::Notification::queued(move |event| {
+                let handler = handler.clone();
+                async move { handler.on_event(event).await }
+            }));
         self
     }
 
     /// Register the audit notification bridge (when `audit` feature is active)
     #[cfg(feature = "audit")]
-    pub fn with_audit(self, audit_logger: crate::audit::AuditLogger) -> Self {
-        let handler = Arc::new(AuditAccountNotification::new(audit_logger));
-        self.with_notification(handler)
+    pub fn with_audit(mut self, audit_logger: crate::audit::AuditLogger) -> Self {
+        let handler = AuditAccountNotification::new(audit_logger);
+        self.notifications
+            .push(crate::notifications::Notification::immediate(
+                move |event| handler.emit(event),
+            ));
+        self
     }
 
     /// Create a new account
@@ -574,12 +584,15 @@ impl AccountService {
 
     fn notify(&self, event: AccountEvent) {
         for handler in &self.notifications {
-            let handler = handler.clone();
-            let event = event.clone();
-            tokio::spawn(async move {
-                handler.on_event(event).await;
-            });
+            handler.dispatch(event.clone());
         }
+    }
+
+    /// Close and drain the optional notification queues shared by all clones.
+    /// Allow three seconds for callbacks, then cancel any stalled handler.
+    /// Audit delivery is drained by the audit logger's own lifecycle.
+    pub async fn shutdown_notifications(&self) {
+        crate::notifications::Notification::shutdown_all(&self.notifications).await;
     }
 }
 
@@ -637,6 +650,12 @@ mod audit_integration {
     #[async_trait]
     impl AccountNotification for AuditAccountNotification {
         async fn on_event(&self, event: AccountEvent) {
+            self.emit(event);
+        }
+    }
+
+    impl AuditAccountNotification {
+        pub(super) fn emit(&self, event: AccountEvent) {
             let (kind, severity, metadata) = match event {
                 AccountEvent::Created {
                     ref account_id,
@@ -744,7 +763,7 @@ mod audit_integration {
                 AuditEvent::new(kind, severity, self.audit_logger.service_name().to_string())
                     .with_metadata(metadata);
 
-            self.audit_logger.log(audit_event).await;
+            self.audit_logger.log_now(audit_event);
         }
     }
 }

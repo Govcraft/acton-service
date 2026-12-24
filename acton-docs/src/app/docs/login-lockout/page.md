@@ -237,7 +237,7 @@ let lockout = LoginLockout::new(config, redis_pool)
 | `AccountLocked` | `attempt_count >= max_attempts` | `identity`, `lockout_duration_secs` |
 | `AccountUnlocked` | Lock cleared (success, expiry, admin) | `identity`, `reason` |
 
-Notifications are dispatched via `tokio::spawn` (fire-and-forget) and never block the login response.
+Each notification handler has one ordered queue with room for 64 pending events. A slow handler cannot block a login response. A full queue skips the newest event and emits a warning. Await `shutdown_notifications()` on the service to close admission across its clones and drain the handlers. A handler that exceeds the three-second drain deadline is cancelled. `with_audit` admits events directly to the [audit mailbox](/docs/audit).
 
 ---
 

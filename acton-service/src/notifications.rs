@@ -15,6 +15,11 @@ pub(crate) struct Notification<E>(Arc<Delivery<E>>);
 
 enum Delivery<E> {
     Queued(Queue<E>),
+    #[cfg(all(
+        feature = "audit",
+        any(feature = "accounts", feature = "login-lockout")
+    ))]
+    Immediate(Box<dyn Fn(E) + Send + Sync>),
 }
 
 struct Queue<E> {
@@ -51,6 +56,14 @@ impl<E: Send + 'static> Notification<E> {
         })))
     }
 
+    #[cfg(all(
+        feature = "audit",
+        any(feature = "accounts", feature = "login-lockout")
+    ))]
+    pub(crate) fn immediate(deliver: impl Fn(E) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Delivery::Immediate(Box::new(deliver))))
+    }
+
     pub(crate) fn dispatch(&self, event: E) -> bool {
         match self.0.as_ref() {
             Delivery::Queued(queue) => {
@@ -66,6 +79,11 @@ impl<E: Send + 'static> Notification<E> {
                     return false;
                 }
             }
+            #[cfg(all(
+                feature = "audit",
+                any(feature = "accounts", feature = "login-lockout")
+            ))]
+            Delivery::Immediate(deliver) => deliver(event),
         }
         true
     }
@@ -90,6 +108,11 @@ impl<E: Send + 'static> Notification<E> {
                         *slot = None;
                     }
                 }
+                #[cfg(all(
+                    feature = "audit",
+                    any(feature = "accounts", feature = "login-lockout")
+                ))]
+                Delivery::Immediate(_) => {}
             }
         }))
         .await;

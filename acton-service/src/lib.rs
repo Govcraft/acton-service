@@ -100,7 +100,7 @@ pub mod error;
 pub mod health;
 pub mod ids;
 pub mod middleware;
-#[cfg(feature = "audit")]
+#[cfg(any(feature = "accounts", feature = "login-lockout", feature = "audit"))]
 mod notifications;
 pub mod pool_health;
 pub mod reload;

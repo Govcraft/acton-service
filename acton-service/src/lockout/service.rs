@@ -57,7 +57,7 @@ pub struct LockoutStatus {
 pub struct LoginLockout {
     config: LockoutConfig,
     redis_pool: RedisPool,
-    notifications: Vec<Arc<dyn LockoutNotification>>,
+    notifications: Vec<crate::notifications::Notification<LockoutEvent>>,
 }
 
 impl LoginLockout {
@@ -72,10 +72,14 @@ impl LoginLockout {
 
     /// Register a notification handler for lockout events
     ///
-    /// Multiple handlers can be registered. Events are dispatched
-    /// via `tokio::spawn` (fire-and-forget).
+    /// Each handler receives events in order, with space for 64 pending events.
+    /// A full queue skips the newest event and logs a warning.
     pub fn with_notification(mut self, handler: Arc<dyn LockoutNotification>) -> Self {
-        self.notifications.push(handler);
+        self.notifications
+            .push(crate::notifications::Notification::queued(move |event| {
+                let handler = handler.clone();
+                async move { handler.on_event(event).await }
+            }));
         self
     }
 
@@ -84,9 +88,13 @@ impl LoginLockout {
     /// Convenience method that wraps the audit logger in an
     /// `AuditLockoutNotification` and registers it.
     #[cfg(feature = "audit")]
-    pub fn with_audit(self, audit_logger: crate::audit::AuditLogger) -> Self {
-        let handler = Arc::new(super::AuditLockoutNotification::new(audit_logger));
-        self.with_notification(handler)
+    pub fn with_audit(mut self, audit_logger: crate::audit::AuditLogger) -> Self {
+        let handler = super::AuditLockoutNotification::new(audit_logger);
+        self.notifications
+            .push(crate::notifications::Notification::immediate(
+                move |event| handler.emit(event),
+            ));
+        self
     }
 
     /// Check the lockout status for an identity without recording a failure
@@ -368,12 +376,15 @@ impl LoginLockout {
     /// Dispatch a notification event to all registered handlers
     fn notify(&self, event: LockoutEvent) {
         for handler in &self.notifications {
-            let handler = Arc::clone(handler);
-            let event = event.clone();
-            tokio::spawn(async move {
-                handler.on_event(event).await;
-            });
+            handler.dispatch(event.clone());
         }
+    }
+
+    /// Close and drain the optional notification queues shared by all clones.
+    /// Allow three seconds for callbacks, then cancel any stalled handler.
+    /// Audit delivery is drained by the audit logger's own lifecycle.
+    pub async fn shutdown_notifications(&self) {
+        crate::notifications::Notification::shutdown_all(&self.notifications).await;
     }
 }
 

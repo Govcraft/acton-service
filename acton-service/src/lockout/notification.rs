@@ -1,15 +1,14 @@
 //! Lockout notification hooks
 //!
 //! Provides a trait for receiving lockout lifecycle events (failed attempts,
-//! threshold warnings, account locks/unlocks). Notifications are dispatched
-//! via `tokio::spawn` so they never block login responses.
+//! threshold warnings, account locks/unlocks). Each hook consumes events
+//! from a bounded queue in admission order.
 
 use async_trait::async_trait;
 
 /// Events emitted during the lockout lifecycle
 ///
-/// Dispatched to [`LockoutNotification`] handlers via fire-and-forget
-/// `tokio::spawn`, so handlers should be lightweight and non-blocking.
+/// Dispatched to [`LockoutNotification`] handlers through bounded, ordered queues.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum LockoutEvent {
@@ -97,8 +96,7 @@ impl std::fmt::Display for UnlockReason {
 pub trait LockoutNotification: Send + Sync + 'static {
     /// Called when a lockout lifecycle event occurs
     ///
-    /// This method is invoked inside `tokio::spawn`, so it will not
-    /// block the login response. Implementations should handle their
-    /// own errors internally (log and continue).
+    /// Handle delivery errors internally. A slow callback delays only this
+    /// hook, and its queue skips new events when full.
     async fn on_event(&self, event: LockoutEvent);
 }
