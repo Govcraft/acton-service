@@ -98,7 +98,7 @@ acton-reactive = "12"
 tokio-util = { version = "0.7.17", features = ["rt"] }
 dashmap = "6.1.0"
 anyhow.workspace = true
-rusty_paseto = "0.10.0"
+rusty_paseto = "0.10.2"
 argon2 = { version = "0.5.3", features = ["std"], optional = true }
 rand = { version = "0.10", optional = true }
 oauth2 = { version = "5.0.0", optional = true }
