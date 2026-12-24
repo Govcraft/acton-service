@@ -1,6 +1,6 @@
 //! Who a rate-limited request is counted as.
 //!
-//! Both limiters, the in-memory [`GovernorRateLimit`] and the Redis-backed
+//! Both limiters, the in-memory `GovernorRateLimit` and the Redis-backed
 //! [`RateLimit`], ask one [`RateClassifier`] which bucket a request belongs to
 //! before they count it. The classifier answers with a [`RateKey`]:
 //!
@@ -15,7 +15,7 @@
 //! claims is anonymous. A service whose callers identify themselves some other
 //! way (a verified client certificate, an API credential its own middleware
 //! checks later in the stack) installs its own classifier with
-//! [`ServiceBuilder::with_rate_classifier`], or with `with_classifier` on either
+//! `ServiceBuilder::with_rate_classifier`, or with `with_classifier` on either
 //! limiter when it wires the middleware by hand.
 //!
 //! [`RateLimitConfig::exempt_paths`] is applied before any classifier runs, so
@@ -41,9 +41,7 @@
 //! unverified credential lets a caller open a fresh bucket per request by
 //! sending a fresh made-up value.
 //!
-//! [`GovernorRateLimit`]: crate::middleware::governor::GovernorRateLimit
 //! [`RateLimit`]: crate::middleware::RateLimit
-//! [`ServiceBuilder::with_rate_classifier`]: crate::service_builder::ServiceBuilder::with_rate_classifier
 //! [`RateLimitConfig::exempt_paths`]: crate::config::RateLimitConfig::exempt_paths
 
 use std::net::IpAddr;

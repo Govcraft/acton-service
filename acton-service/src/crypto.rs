@@ -18,7 +18,7 @@ static INIT: Once = Once::new();
 
 /// Install the rustls default [`CryptoProvider`] selected at compile time.
 ///
-/// Called automatically by [`crate::tls::load_server_config`]. Binaries that
+/// With the `tls` feature, `tls::load_server_config` calls this automatically. Binaries that
 /// drive `reqwest`, `sqlx`, or `tonic` TLS clients without going through the
 /// framework's TLS listener should call this from `main` before issuing any
 /// TLS request.

@@ -11,7 +11,7 @@
 //!
 //! This module offers the other answer: an opt-in second socket carrying the
 //! same bytes, from the same registry, through the same
-//! [`crate::observability::metrics_handler`]. It is configured by
+//! `observability::metrics_handler` with the `observability` feature. It is configured by
 //! `[middleware.metrics.exporter]` and is absent unless that table is written.
 //!
 //! ```toml

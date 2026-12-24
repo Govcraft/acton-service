@@ -167,7 +167,7 @@ type GovernorLimiter =
 
 /// Independent quota for requests before authentication, keyed only by peer IP.
 ///
-/// Use with [`ServiceBuilder::with_pre_auth_rate_limit`](crate::ServiceBuilder::with_pre_auth_rate_limit).
+/// Use with [`ServiceBuilder::with_pre_auth_rate_limit`](crate::service_builder::ServiceBuilder::with_pre_auth_rate_limit).
 /// Forwarded headers and claims never influence this limiter. Requests from one
 /// proxy share its peer-IP bucket. Health and readiness probes are exempt by default.
 #[cfg(feature = "governor")]
