@@ -1,5 +1,9 @@
 #![cfg(feature = "mssql")]
 
+#[path = "common/audit_retention.rs"]
+mod audit_retention;
+#[path = "common/key_rotation.rs"]
+mod key_rotation_contract;
 #[path = "common/revocation.rs"]
 mod revocation_contract;
 
@@ -13,16 +17,18 @@ use acton_service::{
         AuditChain, AuditEvent, AuditEventKind, AuditSeverity,
     },
     auth::{
-        ApiKey, ApiKeyGenerator, ApiKeyPepper, ApiKeyStorage, KeyRotationStorage,
-        MssqlApiKeyStorage, MssqlKeyRotationStorage, MssqlRefreshStorage, RefreshTokenMetadata,
-        RefreshTokenStorage,
+        ApiKey, ApiKeyGenerator, ApiKeyPepper, ApiKeyStorage, MssqlApiKeyStorage,
+        MssqlKeyRotationStorage, MssqlRefreshStorage, RefreshTokenMetadata, RefreshTokenStorage,
     },
     config::DatabaseConfig,
     middleware::TokenRevocation,
     mssql,
 };
 use chrono::{Duration, Utc};
-use testcontainers_modules::{mssql_server::MssqlServer, testcontainers::runners::AsyncRunner};
+use testcontainers_modules::{
+    mssql_server::MssqlServer,
+    testcontainers::{runners::AsyncRunner, ImageExt},
+};
 
 #[tokio::test]
 async fn mssql_backends_initialize_and_accounts_round_trip() {
@@ -35,6 +41,9 @@ async fn mssql_backends_initialize_and_accounts_round_trip() {
 async fn mssql_fixture() {
     let container = MssqlServer::default()
         .with_accept_eula()
+        // CU14 stores its data in root:root mode 0770. Keep the non-root
+        // SQL user and set its group explicitly for rootless Podman.
+        .with_user("mssql:0")
         .start()
         .await
         .expect("start SQL Server container");
@@ -103,10 +112,7 @@ async fn mssql_fixture() {
     let refresh = MssqlRefreshStorage::new(pool.clone())
         .await
         .expect("refresh schema");
-    MssqlKeyRotationStorage::new(pool.clone())
-        .initialize()
-        .await
-        .expect("key rotation schema");
+    key_rotation_contract::contract(MssqlKeyRotationStorage::new(pool.clone())).await;
     let audit = MssqlAuditStorage::new(pool.clone());
     audit.initialize().await.expect("audit schema");
     audit_round_trip_and_corruption(&pool, &audit).await;
@@ -275,12 +281,13 @@ async fn audit_round_trip_and_corruption(pool: &mssql::MssqlPool, storage: &Mssq
     )
     .await
     .is_err());
+    audit_retention::assert_exact_batch(storage, &events).await;
     assert_eq!(
         storage
             .purge_before(events[2].timestamp)
             .await
             .expect("retention purge"),
-        2
+        1
     );
     assert!(
         storage.verify_chain(3).await.is_err(),

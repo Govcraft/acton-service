@@ -1,6 +1,10 @@
 //! Production PostgreSQL pool and audit storage, including verified TLS.
 #![cfg(feature = "postgres")]
 
+#[path = "common/audit_retention.rs"]
+mod audit_retention;
+#[path = "common/key_rotation.rs"]
+mod key_rotation_contract;
 #[path = "common/revocation.rs"]
 mod revocation_contract;
 
@@ -86,6 +90,8 @@ async fn postgres_fixture() {
     let pool = acton_service_postgres::database::create_pool(&(&config).into())
         .await
         .expect("verified TLS pool");
+    key_rotation_contract::contract(acton_service::auth::PgKeyRotationStorage::new(pool.clone()))
+        .await;
     let revocation = acton_service::middleware::revocation::PgTokenRevocation::new(
         pool.clone(),
         acton_service::middleware::revocation::RevocationNamespace::new("fixture-a")
@@ -248,12 +254,13 @@ async fn postgres_fixture() {
             .rows_affected(),
         0
     );
+    audit_retention::assert_exact_batch(&storage, &events).await;
     assert_eq!(
         storage
             .purge_before(events[2].timestamp)
             .await
             .expect("retention purge"),
-        2
+        1
     );
     assert!(
         storage.verify_chain(3).await.is_err(),

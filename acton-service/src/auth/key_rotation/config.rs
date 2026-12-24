@@ -21,7 +21,7 @@ use std::path::PathBuf;
 /// check_interval_secs = 60
 /// retention_days = 90
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRotationConfig {
     /// Enable automated key rotation (default: false)
     ///
@@ -58,7 +58,8 @@ pub struct KeyRotationConfig {
     /// Path to an initial key file for bootstrapping
     ///
     /// When set and no active key exists in the database, this key file
-    /// is read and stored as the first active signing key.
+    /// is read as a raw 32-byte PASETO v4.local key and stored as the first
+    /// active signing key. Existing active keys never read this file.
     #[serde(default)]
     pub bootstrap_key_path: Option<PathBuf>,
 }
