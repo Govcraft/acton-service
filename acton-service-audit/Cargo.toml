@@ -16,7 +16,7 @@ acton-service-core = { version = "0.48.0", path = "../acton-service-core" }
 async-trait.workspace = true
 blake3.workspace = true
 chrono.workspace = true
-mti = "1.1.1"
+mti = "2.0.0"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

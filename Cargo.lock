@@ -37,7 +37,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7504659d9667f63bc23c1da8e896239fbe2b8686d9544ad1eb656415e9a3ab99"
 dependencies = [
  "derive_more",
- "mti 2.0.0",
+ "mti",
  "serde",
 ]
 
@@ -129,7 +129,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "libsql",
- "mti 1.1.2",
+ "mti",
  "oauth2",
  "once_cell",
  "openidconnect",
@@ -197,7 +197,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
- "mti 1.1.2",
+ "mti",
  "serde",
  "serde_json",
  "tokio",
@@ -5350,24 +5350,14 @@ dependencies = [
 
 [[package]]
 name = "mti"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e4f6c6e4d1402d11edfb16ead46166411e95a54b0687200b96927fdbba85964"
-dependencies = [
- "typeid_prefix 1.2.2",
- "typeid_suffix 1.3.1",
-]
-
-[[package]]
-name = "mti"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5474ff31d646d6f8f00b23cc3fb2c01f25fc33a7713f581fd4e6a1431d63df84"
 dependencies = [
  "serde",
  "tracing",
- "typeid_prefix 2.0.0",
- "typeid_suffix 2.0.0",
+ "typeid_prefix",
+ "typeid_suffix",
 ]
 
 [[package]]
@@ -10042,27 +10032,12 @@ checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
 
 [[package]]
 name = "typeid_prefix"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5af7e4a21dd229dd85762274ac916fcb7faacf86cead285642800df04e5d16a2"
-
-[[package]]
-name = "typeid_prefix"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48b93a15b0fb33508b30f82393ed5b857d51b18516677526a74235f9eeed763b"
 dependencies = [
  "serde",
  "tracing",
-]
-
-[[package]]
-name = "typeid_suffix"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0754c26bc8dcb06ce73e12386a82e8dffe94797ef574d2ea6d5557ebdc6257b6"
-dependencies = [
- "uuid",
 ]
 
 [[package]]

@@ -93,7 +93,7 @@ tower-resilience-circuitbreaker = { workspace = true, optional = true }
 tower-resilience-bulkhead = { workspace = true, optional = true }
 cedar-policy = { version = "4.7.0", default-features = false, features = ["datetime", "ipaddr"], optional = true }
 regex = "1.12.2"
-mti = "1.0.0"
+mti = "2.0.0"
 acton-reactive = "12"
 tokio-util = { version = "0.7.17", features = ["rt"] }
 dashmap = "6.1.0"

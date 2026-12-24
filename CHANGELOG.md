@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The workspace uses Acton Reactive 12 and `acton-tokio` 12. Update any direct
   Acton dependency used with service handles. The service prelude exposes
   `ActorRequest` and `ActorBroadcaster` to avoid gRPC and WebSocket name collisions.
+- The service and audit crates now use `mti` 2, matching `acton-ern` 4.
+  Update direct `mti` dependencies when using `RequestId::inner()`,
+  `RequestId::into_inner()` or the underlying ID parse errors. Existing TypeID
+  strings and UUID storage values keep their format.
 - Actor-backed services require a multi-threaded Tokio host. `try_build()` rejects
   duplicate extension types, failed required eager connections and key rotation
   without a working primary store. Audit logging defaults to enabled with `audit`.
