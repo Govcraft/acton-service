@@ -1,10 +1,8 @@
 //! Rustls crypto provider bootstrap.
 //!
-//! `rustls 0.23+` requires a process-wide default [`CryptoProvider`] to be
-//! installed before `ServerConfig::builder()` or `ClientConfig::builder()` is
-//! called. When more than one provider is compiled into the binary (which
-//! happens routinely via transitive deps such as `quinn-proto` and
-//! `jsonwebtoken`), the implicit default is ambiguous and the builder panics.
+//! Use the same [`CryptoProvider`] for TLS configuration, certificate verification
+//! and key loading. Applications can install their own provider before
+//! starting the service. Otherwise the service installs its selected default.
 //!
 //! [`ensure_default_crypto_provider`] installs the provider chosen at compile
 //! time via the `crypto-aws-lc-rs` (default) or `crypto-ring` feature. It is
@@ -13,6 +11,11 @@
 //! [`CryptoProvider`]: rustls::crypto::CryptoProvider
 
 use std::sync::Once;
+
+#[cfg(feature = "tls")]
+use crate::error::{Error, Result};
+#[cfg(feature = "tls")]
+use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 
 static INIT: Once = Once::new();
 
@@ -33,6 +36,29 @@ pub fn ensure_default_crypto_provider() {
         #[cfg(feature = "crypto-ring")]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+/// Preserve a provider installed by the application, including on reload.
+#[cfg(feature = "tls")]
+pub(crate) fn tls_provider() -> Result<std::sync::Arc<rustls::crypto::CryptoProvider>> {
+    ensure_default_crypto_provider();
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| Error::Tls("No rustls crypto provider is installed".into()))
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    ClientConfig::builder_with_provider(tls_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(format!("Configure client TLS versions: {e}")))
+}
+
+#[cfg(feature = "tls")]
+pub(crate) fn server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>> {
+    ServerConfig::builder_with_provider(tls_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(format!("Configure server TLS versions: {e}")))
 }
 
 /// Select the JWT provider enabled by the workspace even when a transitive

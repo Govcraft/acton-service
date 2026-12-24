@@ -236,20 +236,7 @@ fn certified_key_from_material(
     material: &IdentityMaterial,
     config: &ClientIdentityConfig,
 ) -> Result<CertifiedKey> {
-    use tokio_rustls::rustls::crypto::CryptoProvider;
-
-    // The provider supplies the key loader, so it must be installed first, for
-    // the same reason `ClientConfig::builder()` needs it.
-    crate::crypto::ensure_default_crypto_provider();
-
-    let provider = CryptoProvider::get_default().ok_or_else(|| {
-        Error::Tls(
-            "No rustls crypto provider is installed; enable exactly one of the \
-             `crypto-aws-lc-rs` or `crypto-ring` features"
-                .to_string(),
-        )
-    })?;
-
+    let provider = crate::crypto::tls_provider()?;
     let signing_key = provider
         .key_provider
         .load_private_key(material.key.clone_key())
@@ -475,10 +462,8 @@ impl ServerCertVerifier for RotatingWebPkiVerifier {
 /// `root_ca_path` and `exclusive_roots` cannot be honoured differently by the
 /// two paths.
 fn build_peer_verifier(config: &ClientIdentityConfig) -> Result<Arc<WebPkiServerVerifier>> {
-    crate::crypto::ensure_default_crypto_provider();
-
     let roots = build_root_store(config)?;
-    WebPkiServerVerifier::builder(Arc::new(roots))
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crate::crypto::tls_provider()?)
         .build()
         .map_err(|e| {
             Error::Tls(format!(
@@ -527,11 +512,7 @@ pub fn load_rustls_client_config(config: &ClientIdentityConfig) -> Result<Arc<Cl
     let material = load_identity_material(config)?;
     let roots = build_root_store(config)?;
 
-    // Installed already by the pair check above; called again because this
-    // function's contract is to be usable on its own.
-    crate::crypto::ensure_default_crypto_provider();
-
-    let client_config = ClientConfig::builder()
+    let client_config = crate::crypto::client_config_builder()?
         .with_root_certificates(roots)
         .with_client_auth_cert(material.chain.clone(), material.key.clone_key())
         .map_err(|e| Error::Tls(format!("Failed to build rustls client config: {}", e)))?;
@@ -787,7 +768,7 @@ impl ClientIdentitySource {
         // `RotatingWebPkiVerifier`: it delegates to stock webpki verification
         // and weakens nothing. The rotation ability is the entire reason it
         // exists.
-        let tls = ClientConfig::builder()
+        let tls = crate::crypto::client_config_builder()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
             .with_client_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesClientCert>);
@@ -2214,9 +2195,12 @@ mod tests {
                 .expect("ca is a usable anchor");
         }
         let inner_verifier =
-            tokio_rustls::rustls::server::WebPkiClientVerifier::builder(Arc::new(inner_roots))
-                .build()
-                .expect("inner verifier builds");
+            tokio_rustls::rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(inner_roots),
+                crate::crypto::tls_provider().expect("provider"),
+            )
+            .build()
+            .expect("inner verifier builds");
 
         let server_certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_slice_iter(chain.leaf_pem.as_bytes())
@@ -2225,7 +2209,8 @@ mod tests {
         let server_key = PrivateKeyDer::from_pem_slice(chain.leaf_key_pem.as_bytes())
             .expect("server key parses");
 
-        let mut server_config = tokio_rustls::rustls::ServerConfig::builder()
+        let mut server_config = crate::crypto::server_config_builder()
+            .expect("server TLS versions")
             .with_client_cert_verifier(Arc::new(CapturingClientVerifier {
                 seen: Arc::clone(&seen),
                 inner: inner_verifier,

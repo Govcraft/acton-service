@@ -3586,16 +3586,14 @@ mod tests {
     #[cfg(feature = "tls")]
     fn test_server_config() -> std::sync::Arc<tokio_rustls::rustls::ServerConfig> {
         use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
-        use tokio_rustls::rustls::ServerConfig;
-
-        crate::crypto::ensure_default_crypto_provider();
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("self-signed cert generation");
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
 
         std::sync::Arc::new(
-            ServerConfig::builder()
+            crate::crypto::server_config_builder()
+                .expect("server TLS versions")
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key.into())
                 .expect("server config"),

@@ -103,7 +103,11 @@ async fn connect(
         .add(CertificateDer::from_pem_slice(cert_pem.as_bytes()).expect("parse test cert"))
         .expect("trust test cert");
 
-    let mut config = rustls::ClientConfig::builder()
+    acton_service::crypto::ensure_default_crypto_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default().expect("provider installed");
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .expect("client TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();

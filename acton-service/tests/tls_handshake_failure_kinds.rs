@@ -27,6 +27,19 @@ use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::TlsConnector;
 
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    acton_service::crypto::ensure_default_crypto_provider();
+    rustls::crypto::CryptoProvider::get_default()
+        .expect("provider installed")
+        .clone()
+}
+
+fn client_builder() -> rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
+    ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("client TLS versions")
+}
+
 /// Bounds every wait. A loopback handshake fails in milliseconds; the bound
 /// is generous because it is only ever reached on failure, and a loaded CI
 /// runner should not be what fails a test.
@@ -133,15 +146,16 @@ fn pki() -> Pki {
 /// accepting in the background. Returns its address and a receiver that
 /// yields once per completed handshake.
 async fn serve(pki: &Pki, handshake_timeout: Duration) -> (SocketAddr, UnboundedReceiver<()>) {
-    acton_service::crypto::ensure_default_crypto_provider();
     init_metrics();
 
     let mut roots = RootCertStore::empty();
     roots.add(pki.ca.clone()).expect("trust the test CA");
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
         .build()
         .expect("client verifier");
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("server TLS versions")
         .with_client_cert_verifier(verifier)
         .with_single_cert(pki.server.chain.clone(), pki.server.key.clone_key())
         .expect("server config");
@@ -164,7 +178,7 @@ async fn serve(pki: &Pki, handshake_timeout: Duration) -> (SocketAddr, Unbounded
 async fn tls_client(pki: &Pki, addr: SocketAddr, identity: Option<&Identity>) {
     let mut roots = RootCertStore::empty();
     roots.add(pki.ca.clone()).expect("trust the test CA");
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let builder = client_builder().with_root_certificates(roots);
     let config = match identity {
         Some(id) => builder
             .with_client_auth_cert(id.chain.clone(), id.key.clone_key())
@@ -285,7 +299,7 @@ async fn a_trusted_client_is_not_a_failure() {
 
     let mut roots = RootCertStore::empty();
     roots.add(pki.ca.clone()).expect("trust the test CA");
-    let config = ClientConfig::builder()
+    let config = client_builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(pki.client.chain.clone(), pki.client.key.clone_key())
         .expect("client identity");
