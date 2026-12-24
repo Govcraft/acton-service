@@ -183,29 +183,6 @@ pub(crate) struct ClickHouseClientConnectionFailed {
 // Background Worker Agent messages
 // =============================================================================
 
-/// Internal message: a task has been accepted and should be tracked
-///
-/// Sent before the task is spawned so the agent can never receive a
-/// [`TaskCompleted`] for an ID it has not registered.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RegisterTask {
-    /// The task ID being registered
-    pub task_id: String,
-    /// Token that cancels this task specifically
-    pub cancellation_token: tokio_util::sync::CancellationToken,
-}
-
-/// Internal message: a task reached a terminal state
-///
-/// Sent by the spawned task itself, so status has exactly one writer.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TaskCompleted {
-    /// The task ID that finished
-    pub task_id: String,
-    /// The status it finished in
-    pub status: super::background_worker::TaskStatus,
-}
-
 /// Message to cancel a running background task
 #[derive(Clone, Debug, Default)]
 pub struct CancelTask {

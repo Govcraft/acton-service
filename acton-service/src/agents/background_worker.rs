@@ -12,62 +12,53 @@
 //!
 //! # Architecture
 //!
-//! The agent owns the task registry outright: it lives in
-//! [`BackgroundWorkerState`] as a plain `HashMap`, reached only from handlers,
-//! which the runtime already serializes. Nothing here is behind a lock, because
-//! nothing else writes it.
+//! The actor reserves an ID and starts a tracked runner in the same mailbox
+//! turn. A successful admission reply gives the caller a single-use ticket
+//! for handing the runner its job. This lets the caller wait for capacity
+//! without blocking the actor or requiring a cloneable user future.
 //!
-//! Spawned work reports its outcome back as a [`TaskCompleted`] message rather
-//! than writing a shared status cell. Registration is sent before the task is
-//! spawned, and mailboxes are FIFO, so the agent can never see a completion for
-//! a task it has not yet registered.
-//!
-//! The one shared handle is a [`TaskTracker`], which exists so `before_stop` can
-//! await in-flight work. That is a task registry, not decision state: the agent
-//! never branches on it, and draining cannot be done through the mailbox because
-//! the message loop is not running while `before_stop` is.
+//! The actor owns all task records. Runners report start and completion to
+//! it, and cancellation also interrupts a runner waiting for mailbox space.
+//! Shutdown therefore never needs a free inbox slot to finish a task.
 //!
 //! # Example
 //!
 //! ```rust,ignore
-//! use acton_service::agents::prelude::*;
+//! use acton_service::agents::{BackgroundWorker, BackgroundWorkerConfig};
+//! use acton_reactive::prelude::ActonApp;
 //!
-//! let mut runtime = ActonApp::launch();
+//! let mut runtime = ActonApp::launch_async().await;
 //! let config = BackgroundWorkerConfig { enabled: true, ..Default::default() };
 //! let worker = BackgroundWorker::spawn(&mut runtime, &config).await?;
-//!
-//! // Submit a background task
-//! worker.submit("my-task", || async move {
-//!     // Do background work
-//!     tokio::time::sleep(Duration::from_secs(10)).await;
-//!     Ok(())
-//! }).await;
-//!
-//! // Check task status
-//! let status = worker.task_status("my-task").await?;
-//!
-//! // Cancel a specific task and wait for it to stop
-//! worker.cancel("my-task").await?;
-//!
-//! // Graceful shutdown cancels all remaining tasks
+//! worker.try_submit("my-task", || async { Ok(()) }).await?;
+//! let status = worker.wait_for_task("my-task").await?;
 //! runtime.shutdown_all().await?;
 //! ```
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use acton_reactive::prelude::{Reply, *};
+use acton_reactive::prelude::*;
+use acton_reactive::runtime::{
+    sync::{oneshot, CancellationToken},
+    task::JoinHandle,
+};
+use futures::{
+    future::{join_all, BoxFuture, Shared},
+    FutureExt,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
 use super::messages::{
-    CancelTask, CleanupFinishedTasks, GetAllTaskStatuses, GetTaskStatus, RegisterTask,
-    TaskCompleted, TaskStatusResponse, WaitForTask,
+    CancelTask, CleanupFinishedTasks, GetAllTaskStatuses, GetTaskStatus, TaskStatusResponse,
+    WaitForTask,
 };
+use super::{external_reply, IoContext};
 
 fn default_task_shutdown_timeout_secs() -> u64 {
     5
@@ -125,166 +116,339 @@ impl TaskStatus {
     }
 }
 
-/// One tracked task, owned exclusively by the agent.
-///
-/// Plain fields rather than `Arc<Mutex<..>>`: the agent's message loop is the
-/// mutual exclusion, so a lock here would guard against a writer that does not
-/// exist.
+/// Why a background task could not be submitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TaskSubmissionError {
+    /// The ID is still in the registry, including completed tasks awaiting cleanup.
+    DuplicateId(String),
+    /// The worker has stopped accepting tasks.
+    Stopped,
+    /// The pending task was cancelled before the caller could start it.
+    Cancelled,
+    /// The admission request could not be completed.
+    Admission(AskError),
+}
+
+impl fmt::Display for TaskSubmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateId(id) => write!(f, "background task {id:?} is already tracked"),
+            Self::Stopped => f.write_str("background worker has stopped"),
+            Self::Cancelled => f.write_str("background task was cancelled before it started"),
+            Self::Admission(err) => write!(f, "background task admission failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskSubmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Admission(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+type Job = BoxFuture<'static, anyhow::Result<()>>;
+type Runner = Shared<JoinHandle<Option<TaskStatus>>>;
+
+#[derive(Debug, Clone)]
+struct Admission {
+    // Acton replies must be cloneable. All copies can transfer just one job.
+    start: Arc<oneshot::Sender<Job>>,
+    cancellation: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+struct RegisterTask(String);
+
+impl Request for RegisterTask {
+    type Response = Result<Admission, TaskSubmissionError>;
+}
+
+#[derive(Debug, Clone)]
+struct TaskStarted(String);
+
+#[derive(Debug, Clone)]
+struct TaskCompleted {
+    task_id: String,
+    // A dropped submission withdraws its reservation without running work.
+    status: Option<TaskStatus>,
+}
+
+#[derive(Debug, Clone)]
+struct CancelAndWait(String);
+
+impl Request for CancelAndWait {
+    type Response = Option<TaskStatusResponse>;
+}
+
+#[derive(Debug, Clone)]
+struct CleanupTick;
+
 #[derive(Debug)]
 struct TaskRecord {
-    /// Cancels this task specifically
-    cancellation_token: CancellationToken,
-    /// Current status, updated only by the `TaskCompleted` handler
+    cancellation: CancellationToken,
     status: TaskStatus,
+    // A stop can interrupt the completion message. Keep the runner's real
+    // result for those waiters until the actor has handled its delivery.
+    runner: Option<Runner>,
+    waiters: Vec<OutboundEnvelope>,
 }
 
-/// State for the background worker agent
+/// The worker actor exclusively owns task admission, status and waiters.
 #[derive(Debug, Default)]
 pub struct BackgroundWorkerState {
-    /// Every task the agent knows about, keyed by task ID
     tasks: HashMap<String, TaskRecord>,
-    /// Callers blocked in `WaitForTask`, keyed by the task they are waiting on
-    waiters: HashMap<String, Vec<OutboundEnvelope>>,
-    /// Root cancellation token; cancelling it cancels every task's child token
-    root_token: Option<CancellationToken>,
-    /// Tracks spawned tasks so shutdown can await them
-    tracker: Option<TaskTracker>,
-    /// How long shutdown waits for in-flight tasks
-    shutdown_timeout: Duration,
+    stopping: CancellationToken,
+    semaphore: Option<Arc<Semaphore>>,
+    cleanup: Option<ScheduledSend>,
+    io: IoContext,
 }
 
-/// Service wrapper for the background worker agent
+impl BackgroundWorkerState {
+    fn register(
+        &mut self,
+        task_id: &str,
+        actor: ActorHandle,
+    ) -> Result<Admission, TaskSubmissionError> {
+        if self.stopping.is_cancelled() {
+            return Err(TaskSubmissionError::Stopped);
+        }
+        if self.tasks.contains_key(task_id) {
+            return Err(TaskSubmissionError::DuplicateId(task_id.to_owned()));
+        }
+
+        let cancellation = self.stopping.child_token();
+        let (start, job) = oneshot::channel();
+        let runner = actor.tracker().spawn(run_task(
+            task_id.to_owned(),
+            actor,
+            job,
+            self.io.clone(),
+            cancellation.clone(),
+            self.stopping.clone(),
+        ));
+        self.tasks.insert(
+            task_id.to_owned(),
+            TaskRecord {
+                status: TaskStatus::Pending,
+                cancellation: cancellation.clone(),
+                runner: Some(runner.shared()),
+                waiters: Vec::new(),
+            },
+        );
+        Ok(Admission {
+            start: Arc::new(start),
+            cancellation,
+        })
+    }
+
+    fn wait_for(
+        &mut self,
+        task_id: &str,
+        reply: OutboundEnvelope,
+        cancel: bool,
+    ) -> BoxFuture<'static, ()> {
+        let response = match self.tasks.get_mut(task_id) {
+            None => None,
+            Some(record) if record.status.is_terminal() => Some(TaskStatusResponse {
+                task_id: task_id.to_owned(),
+                status: record.status.clone(),
+            }),
+            Some(record) => {
+                if cancel {
+                    record.cancellation.cancel();
+                }
+                record.waiters.push(reply);
+                return Reply::ready();
+            }
+        };
+        Reply::pending(async move { reply.send(response).await })
+    }
+
+    fn cleanup_finished(&mut self) -> usize {
+        let before = self.tasks.len();
+        self.tasks.retain(|_, record| !record.status.is_terminal());
+        before - self.tasks.len()
+    }
+
+    fn request_stop(&self) {
+        self.stopping.cancel();
+        if let Some(semaphore) = &self.semaphore {
+            semaphore.close();
+        }
+        if let Some(cleanup) = &self.cleanup {
+            cleanup.cancel();
+        }
+    }
+}
+
+async fn run_task(
+    task_id: String,
+    actor: ActorHandle,
+    job: oneshot::Receiver<Job>,
+    io: IoContext,
+    cancellation: CancellationToken,
+    stopping: CancellationToken,
+) -> Option<TaskStatus> {
+    // Catch failures both while constructing the user future and while
+    // polling it. Drop the future (and its permit) before reporting status.
+    let run = async {
+        let Some(work) = job.await else {
+            // Dropping the ticket can race the cancellation branch below.
+            return cancellation.is_cancelled().then_some(TaskStatus::Cancelled);
+        };
+        actor.send(TaskStarted(task_id.clone())).await;
+        if cancellation.is_cancelled() {
+            return Some(TaskStatus::Cancelled);
+        }
+        Some(match io.run(work).await {
+            Ok(()) => TaskStatus::Completed,
+            Err(err) => TaskStatus::Failed(err.to_string()),
+        })
+    };
+    let status = AssertUnwindSafe(async {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Some(TaskStatus::Cancelled),
+            status = run => status,
+        }
+    })
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|_| {
+        tracing::error!(%task_id, "Background task panicked");
+        Some(TaskStatus::Failed("background task panicked".to_owned()))
+    });
+
+    // A full inbox must never keep a terminating worker waiting for itself.
+    tokio::select! {
+        biased;
+        () = stopping.cancelled() => {},
+        () = actor.send(TaskCompleted { task_id, status: status.clone() }) => {},
+    }
+    status
+}
+
+async fn release_waiters(
+    waiters: Vec<OutboundEnvelope>,
+    task_id: String,
+    status: Option<TaskStatus>,
+) {
+    let response = status.map(|status| TaskStatusResponse { task_id, status });
+    for waiter in waiters {
+        waiter.send(response.clone()).await;
+    }
+}
+
+fn schedule_cleanup(handle: &ActorHandle, seconds: u64) -> Option<ScheduledSend> {
+    Interval::from_secs(seconds)
+        .map(|interval| handle.send_every(CleanupTick, interval, Cadence::FixedRate))
+}
+
+/// Service wrapper for the background worker agent.
 ///
-/// Provides a clean API for submitting and managing background tasks. Every
-/// query goes through the agent, which is the only owner of task state.
+/// Every query goes through the actor, which owns the task registry.
 #[derive(Clone)]
 pub struct BackgroundWorker {
-    /// Handle for sending messages to the agent
     agent_handle: ActorHandle,
-    /// Root cancellation token for creating child tokens
-    root_token: CancellationToken,
-    /// Optional semaphore for concurrency limiting
+    stopping: CancellationToken,
     semaphore: Option<Arc<Semaphore>>,
-    /// Tracks spawned tasks so shutdown can await them
-    tracker: TaskTracker,
-    /// Timeout for individual task shutdown
     shutdown_timeout: Duration,
 }
 
 impl BackgroundWorker {
-    /// Spawn a new background worker agent
+    /// Spawn a new background worker agent.
     ///
-    /// The worker will manage background tasks with graceful shutdown support.
-    /// Configuration controls concurrency limits, shutdown timeouts, and
-    /// periodic cleanup behavior.
+    /// # Errors
+    ///
+    /// Returns an error when the concurrency limit exceeds the semaphore's capacity.
     pub async fn spawn(
         runtime: &mut ActorRuntime,
         config: &BackgroundWorkerConfig,
     ) -> anyhow::Result<Self> {
-        let root_token = CancellationToken::new();
-        let tracker = TaskTracker::new();
+        Self::start(runtime.new_actor::<BackgroundWorkerState>(), config).await
+    }
+
+    async fn start(
+        mut agent: ManagedActor<Idle, BackgroundWorkerState>,
+        config: &BackgroundWorkerConfig,
+    ) -> anyhow::Result<Self> {
+        if config.max_concurrent_tasks > Semaphore::MAX_PERMITS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "background worker concurrency exceeds the maximum number of permits",
+            )
+            .into());
+        }
+        let semaphore = (config.max_concurrent_tasks > 0)
+            .then(|| Arc::new(Semaphore::new(config.max_concurrent_tasks)));
         let shutdown_timeout = Duration::from_secs(config.task_shutdown_timeout_secs);
+        let stopping = agent.model.stopping.clone();
+        agent.model.io = IoContext::capture();
+        agent.model.semaphore.clone_from(&semaphore);
+        agent.model.cleanup = schedule_cleanup(agent.handle(), config.cleanup_interval_secs);
 
-        let semaphore = if config.max_concurrent_tasks > 0 {
-            Some(Arc::new(Semaphore::new(config.max_concurrent_tasks)))
-        } else {
-            None
-        };
-
-        let mut agent = runtime.new_actor::<BackgroundWorkerState>();
-
-        agent.model.root_token = Some(root_token.clone());
-        agent.model.tracker = Some(tracker.clone());
-        agent.model.shutdown_timeout = shutdown_timeout;
-
-        // A task becomes visible to the agent here, before it is spawned, so a
-        // completion can never arrive for an unknown ID.
         agent.mutate_on::<RegisterTask>(|agent, envelope| {
-            let msg = envelope.message();
-            agent.model.tasks.insert(
-                msg.task_id.clone(),
-                TaskRecord {
-                    cancellation_token: msg.cancellation_token.clone(),
-                    status: TaskStatus::Running,
-                },
-            );
-            tracing::info!(task_id = %msg.task_id, "Background task submitted");
-            Reply::ready()
+            let handle = agent.handle().clone();
+            let result = agent.model.register(&envelope.message().0, handle);
+            let reply = envelope.reply_envelope();
+            Reply::pending(async move { reply.send(result).await })
         });
 
-        // The spawned task reports its own outcome; the agent is the only
-        // writer of status.
+        agent.mutate_on_sync::<TaskStarted>(|agent, envelope| {
+            if let Some(record) = agent.model.tasks.get_mut(&envelope.message().0) {
+                record.status = TaskStatus::Running;
+            }
+        });
+
         agent.mutate_on::<TaskCompleted>(|agent, envelope| {
             let msg = envelope.message();
-            if let Some(record) = agent.model.tasks.get_mut(&msg.task_id) {
-                record.status = msg.status.clone();
-            }
-
-            tracing::debug!(
-                task_id = %msg.task_id,
-                status = ?msg.status,
-                "Background task reached a terminal state"
-            );
-
-            // Release anyone blocked on this task finishing.
-            let waiters = agent.model.waiters.remove(&msg.task_id).unwrap_or_default();
-            let response = TaskStatusResponse {
-                task_id: msg.task_id.clone(),
-                status: msg.status.clone(),
+            let Some(record) = agent.model.tasks.get_mut(&msg.task_id) else {
+                return Reply::ready();
             };
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(Some(response.clone())).await;
-                }
-            })
-        });
-
-        // Cancellation is a request, not a wait: the task notices its token and
-        // reports back through `TaskCompleted`. Callers who want to wait use
-        // `WaitForTask`, which is what `BackgroundWorker::cancel` does.
-        agent.mutate_on::<CancelTask>(|agent, envelope| {
-            let task_id = &envelope.message().task_id;
-            if let Some(record) = agent.model.tasks.get(task_id) {
-                record.cancellation_token.cancel();
-                tracing::info!(task_id = %task_id, "Task cancellation requested");
+            let waiters = std::mem::take(&mut record.waiters);
+            if let Some(status) = &msg.status {
+                record.status = status.clone();
+                record.runner = None;
             } else {
-                tracing::warn!(task_id = %task_id, "Task not found for cancellation");
+                agent.model.tasks.remove(&msg.task_id);
             }
-            Reply::ready()
+            Reply::pending(release_waiters(
+                waiters,
+                msg.task_id.clone(),
+                msg.status.clone(),
+            ))
         });
 
-        // Answers now if the task is already finished or unknown, otherwise
-        // parks the reply envelope until `TaskCompleted` arrives. Holding the
-        // envelope is what lets a caller await completion without polling.
-        agent.mutate_on::<WaitForTask>(|agent, envelope| {
-            let task_id = envelope.message().task_id.clone();
-            let reply = envelope.reply_envelope();
-
-            let settled = match agent.model.tasks.get(&task_id) {
-                None => Some(None),
-                Some(record) if record.status.is_terminal() => Some(Some(TaskStatusResponse {
-                    task_id: task_id.clone(),
-                    status: record.status.clone(),
-                })),
-                Some(_) => None,
-            };
-
-            match settled {
-                Some(response) => Reply::pending(async move {
-                    reply.send(response).await;
-                }),
-                None => {
-                    agent.model.waiters.entry(task_id).or_default().push(reply);
-                    Reply::ready()
-                }
+        agent.mutate_on_sync::<CancelTask>(|agent, envelope| {
+            if let Some(record) = agent.model.tasks.get(&envelope.message().task_id) {
+                record.cancellation.cancel();
             }
+        });
+
+        agent.mutate_on::<CancelAndWait>(|agent, envelope| {
+            agent
+                .model
+                .wait_for(&envelope.message().0, envelope.reply_envelope(), true)
+        });
+
+        agent.mutate_on::<WaitForTask>(|agent, envelope| {
+            let Some(reply) = external_reply(envelope.reply_envelope()) else {
+                return Reply::ready();
+            };
+            agent
+                .model
+                .wait_for(&envelope.message().task_id, reply, false)
         });
 
         agent.act_on::<GetTaskStatus>(|agent, envelope| {
+            let Some(reply) = external_reply(envelope.reply_envelope()) else {
+                return Reply::ready();
+            };
             let task_id = envelope.message().task_id.clone();
-            let reply = envelope.reply_envelope();
-
             let response = agent
                 .model
                 .tasks
@@ -293,14 +457,13 @@ impl BackgroundWorker {
                     task_id,
                     status: record.status.clone(),
                 });
-
-            Reply::pending(async move {
-                reply.send(response).await;
-            })
+            Reply::pending(async move { reply.send(response).await })
         });
 
         agent.act_on::<GetAllTaskStatuses>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
+            let Some(reply) = external_reply(envelope.reply_envelope()) else {
+                return Reply::ready();
+            };
             let statuses: Vec<TaskStatusResponse> = agent
                 .model
                 .tasks
@@ -310,207 +473,167 @@ impl BackgroundWorker {
                     status: record.status.clone(),
                 })
                 .collect();
-
-            Reply::pending(async move {
-                reply.send(statuses).await;
-            })
+            Reply::pending(async move { reply.send(statuses).await })
         });
 
-        // Drop finished tasks so the registry does not grow without bound.
         agent.mutate_on::<CleanupFinishedTasks>(|agent, envelope| {
-            let before = agent.model.tasks.len();
-            agent
-                .model
-                .tasks
-                .retain(|_, record| !record.status.is_terminal());
-            let removed = before - agent.model.tasks.len();
-
-            let reply = envelope.reply_envelope();
-            Reply::pending(async move {
-                reply.send(removed).await;
-            })
+            let removed = agent.model.cleanup_finished();
+            let Some(reply) = external_reply(envelope.reply_envelope()) else {
+                return Reply::ready();
+            };
+            Reply::pending(async move { reply.send(removed).await })
         });
 
-        // Graceful shutdown - cancel all tasks, then wait for them
+        // Timer messages have no caller and must not reply into their own inbox.
+        agent.mutate_on_sync::<CleanupTick>(|agent, _| {
+            agent.model.cleanup_finished();
+        });
+
         agent.before_stop(|agent| {
-            let root_token = agent.model.root_token.clone();
-            let tracker = agent.model.tracker.clone();
-            let timeout = agent.model.shutdown_timeout;
-            let task_count = agent.model.tasks.len();
-
-            Reply::pending(async move {
-                let Some(tracker) = tracker else {
-                    return;
-                };
-
-                if task_count == 0 && tracker.is_empty() {
-                    tracing::info!("BackgroundWorker stopping with no active tasks");
-                    return;
-                }
-
-                tracing::info!(
-                    task_count,
-                    "BackgroundWorker stopping, cancelling all tasks..."
-                );
-
-                if let Some(token) = root_token {
-                    token.cancel();
-                }
-
-                // Closing refuses new registrations so `wait` can terminate.
-                tracker.close();
-                if acton_reactive::runtime::time::timeout(timeout, tracker.wait())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        remaining = tracker.len(),
-                        "Background tasks did not stop within the shutdown timeout"
-                    );
-                } else {
-                    tracing::info!("All background tasks stopped");
-                }
-            })
-        });
-
-        agent.after_start(|_agent| {
-            tracing::info!("BackgroundWorker agent started");
+            agent.model.request_stop();
             Reply::ready()
         });
 
-        let handle = agent.start().await;
-
-        let worker = Self {
-            agent_handle: handle,
-            root_token,
-            semaphore,
-            tracker,
-            shutdown_timeout,
-        };
-
-        // Spawn periodic cleanup task if configured
-        if config.cleanup_interval_secs > 0 {
-            let cleanup_handle = worker.agent_handle.clone();
-            let cleanup_token = worker.root_token.child_token();
-            let interval = Duration::from_secs(config.cleanup_interval_secs);
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = cleanup_token.cancelled() => break,
-                        _ = ticker.tick() => {
-                            cleanup_handle.send(CleanupFinishedTasks).await;
-                            tracing::debug!("Periodic background task cleanup requested");
-                        }
-                    }
+        agent.after_stop(move |agent| {
+            // Forced shutdown can skip before_stop. A graceful shutdown also
+            // delivers any already-buffered requests between these two hooks.
+            agent.model.request_stop();
+            // The actor's own tracker includes this hook. Wait only for
+            // the runners, whose final sends no longer need inbox capacity.
+            let cleanup = agent.model.cleanup.clone();
+            let remaining = agent
+                .model
+                .tasks
+                .iter()
+                .filter_map(|(id, record)| {
+                    let runner = record.runner.clone()?;
+                    let waiters = record.waiters.clone();
+                    let id = id.clone();
+                    Some(async move {
+                        let status = runner.await.unwrap_or_else(|err| {
+                            Some(if err.is_cancelled() {
+                                TaskStatus::Cancelled
+                            } else {
+                                TaskStatus::Failed(err.to_string())
+                            })
+                        });
+                        release_waiters(waiters, id, status).await;
+                    })
+                })
+                .collect::<Vec<_>>();
+            Reply::pending(async move {
+                // Only wait for the schedule once the inbox has closed. A
+                // delivery already in flight can still be awaiting capacity.
+                if let Some(schedule) = cleanup {
+                    schedule.outcome().await;
                 }
-            });
-        }
+                if runtime::time::timeout(shutdown_timeout, join_all(remaining))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("Background tasks did not stop within the shutdown timeout");
+                }
+            })
+        });
 
-        Ok(worker)
+        Ok(Self {
+            agent_handle: agent.start().await,
+            stopping,
+            semaphore,
+            shutdown_timeout,
+        })
     }
 
-    /// Submit a new background task
+    /// Submit a new background task, logging any rejection.
     ///
-    /// The task is spawned and tracked by the agent. If a concurrency limit is
-    /// configured, this method awaits a free slot, providing backpressure to
-    /// callers.
-    ///
-    /// # Arguments
-    ///
-    /// * `task_id` - Unique identifier for the task
-    /// * `work` - Closure producing the future that performs the work
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// worker.submit("cleanup-job", || async {
-    ///     do_cleanup().await?;
-    ///     Ok(())
-    /// }).await;
-    /// ```
+    /// When a concurrency limit is configured this waits for a free slot.
+    /// Use [`Self::try_submit`] to handle duplicate IDs or shutdown explicitly.
     pub async fn submit<F, Fut>(&self, task_id: impl Into<String>, work: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let task_id = task_id.into();
+        if let Err(error) = self.try_submit(task_id.clone(), work).await {
+            tracing::warn!(%task_id, %error, "Background task rejected");
+        }
+    }
 
-        // Acquire concurrency permit before spawning (provides backpressure)
-        let permit = if let Some(ref sem) = self.semaphore {
-            match sem.clone().acquire_owned().await {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    tracing::warn!(task_id = %task_id, "Semaphore closed, task not submitted");
-                    return;
-                }
+    /// Reserve a task ID and wait for a concurrency slot before handing off work.
+    ///
+    /// The task is [`TaskStatus::Pending`] while waiting. Cancelling it also
+    /// interrupts the wait. Dropping this future before handoff withdraws the
+    /// reservation. Once accepted, the task runs independently of this caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskSubmissionError`] if admission fails, the worker closes,
+    /// the waiting task is cancelled, or its ID is still tracked. Remove
+    /// terminal records with [`Self::cleanup_finished_tasks`] before reusing IDs.
+    pub async fn try_submit<F, Fut>(
+        &self,
+        task_id: impl Into<String>,
+        work: F,
+    ) -> Result<(), TaskSubmissionError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        if self.stopping.is_cancelled() {
+            return Err(TaskSubmissionError::Stopped);
+        }
+        let admission = self
+            .agent_handle
+            .ask(RegisterTask(task_id.into()))
+            .await
+            .map_err(|err| match err {
+                AskError::Undeliverable | AskError::Cancelled => TaskSubmissionError::Stopped,
+                _ => TaskSubmissionError::Admission(err),
+            })??;
+        let cancelled = || {
+            if self.stopping.is_cancelled() {
+                TaskSubmissionError::Stopped
+            } else {
+                TaskSubmissionError::Cancelled
+            }
+        };
+        let permit = if let Some(semaphore) = &self.semaphore {
+            tokio::select! {
+                biased;
+                () = admission.cancellation.cancelled() => return Err(cancelled()),
+                permit = semaphore.clone().acquire_owned() =>
+                    Some(permit.map_err(|_| TaskSubmissionError::Stopped)?),
             }
         } else {
             None
         };
 
-        let cancel_token = self.root_token.child_token();
-
-        // Registered before the task exists. Mailboxes are FIFO, so the agent
-        // processes this ahead of the completion the task will send.
-        self.agent_handle
-            .send(RegisterTask {
-                task_id: task_id.clone(),
-                cancellation_token: cancel_token.clone(),
-            })
-            .await;
-
-        let agent_handle = self.agent_handle.clone();
-        self.tracker.spawn(async move {
-            let _permit = permit;
-
-            let status = tokio::select! {
-                biased;
-
-                () = cancel_token.cancelled() => {
-                    tracing::debug!(task_id = %task_id, "Task cancelled");
-                    TaskStatus::Cancelled
-                }
-                result = work() => match result {
-                    Ok(()) => {
-                        tracing::debug!(task_id = %task_id, "Task completed successfully");
-                        TaskStatus::Completed
-                    }
-                    Err(e) => {
-                        tracing::warn!(task_id = %task_id, error = %e, "Task failed");
-                        TaskStatus::Failed(e.to_string())
-                    }
-                },
-            };
-
-            agent_handle.send(TaskCompleted { task_id, status }).await;
-        });
+        if admission.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        admission
+            .start
+            .send(Box::pin(async move {
+                let _permit = permit;
+                work().await
+            }))
+            .map_err(|_| cancelled())
     }
 
-    /// Cancel a task and wait for it to stop
+    /// Cancel a task and wait for it to stop.
     ///
+    /// The same mailbox turn records cancellation and registers the waiter.
     /// Returns the task's final status, or `None` if no such task is tracked.
-    /// Waiting is bounded by the configured shutdown timeout.
     ///
     /// # Errors
     ///
-    /// Returns [`AskError`] if the agent cannot be reached or does not answer
-    /// within the timeout.
+    /// Returns [`AskError`] if the actor cannot be reached or does not answer
+    /// within the configured shutdown timeout.
     pub async fn cancel(&self, task_id: impl Into<String>) -> Result<Option<TaskStatus>, AskError> {
-        let task_id = task_id.into();
-        self.agent_handle
-            .send(CancelTask {
-                task_id: task_id.clone(),
-            })
-            .await;
-
         let response = self
             .agent_handle
-            .ask_with_timeout(WaitForTask { task_id }, self.shutdown_timeout)
+            .ask_with_timeout(CancelAndWait(task_id.into()), self.shutdown_timeout)
             .await?;
-
         Ok(response.map(|r| r.status))
     }
 
@@ -571,7 +694,7 @@ impl BackgroundWorker {
         Ok(self.all_task_statuses().await?.len())
     }
 
-    /// Get the count of tasks that have not yet reached a terminal state
+    /// Get the count of running tasks. Pending reservations are excluded.
     ///
     /// # Errors
     ///
@@ -782,17 +905,17 @@ mod tests {
         let max_observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Semaphore::new(0));
 
-        // submit() blocks on the permit, so the submits must run concurrently
-        // or the third would wait forever on a permit held by the first two.
+        // Submit concurrently, since the third job needs a permit held by the first two.
+        let mut submissions = tokio::task::JoinSet::new();
         for i in 0..4 {
             let rx = release_rx.clone();
             let running = running.clone();
             let max_observed = max_observed.clone();
             let started = started.clone();
             let worker = worker.clone();
-            tokio::spawn(async move {
+            submissions.spawn(async move {
                 worker
-                    .submit(format!("task-{i}"), move || async move {
+                    .try_submit(format!("task-{i}"), move || async move {
                         let current = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         max_observed.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
                         started.add_permits(1);
@@ -803,7 +926,7 @@ mod tests {
                         running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     })
-                    .await;
+                    .await
             });
         }
 
@@ -818,8 +941,14 @@ mod tests {
         );
 
         release_tx.send(true).unwrap();
+        while let Some(result) = submissions.join_next().await {
+            result.unwrap().unwrap();
+        }
         for i in 0..4 {
-            worker.wait_for_task(format!("task-{i}")).await.unwrap();
+            assert_eq!(
+                worker.wait_for_task(format!("task-{i}")).await.unwrap(),
+                Some(TaskStatus::Completed)
+            );
         }
         assert_eq!(
             max_observed.load(std::sync::atomic::Ordering::SeqCst),
@@ -845,35 +974,446 @@ mod tests {
         runtime.shutdown_all().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn shutdown_cancels_tasks_that_are_still_running() {
-        let (mut runtime, worker) = worker_with(BackgroundWorkerConfig {
-            enabled: true,
-            max_concurrent_tasks: 0,
-            task_shutdown_timeout_secs: 5,
-            cleanup_interval_secs: 0,
-        })
-        .await;
+    const LIMIT: Duration = Duration::from_secs(3);
 
-        let observed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = observed_cancel.clone();
+    fn single_slot() -> BackgroundWorkerConfig {
+        BackgroundWorkerConfig {
+            max_concurrent_tasks: 1,
+            ..Default::default()
+        }
+    }
 
+    async fn worker_at_capacity() -> (ActorRuntime, BackgroundWorker) {
+        let (runtime, worker) = worker_with(single_slot()).await;
+        let (started, waiting) = tokio::sync::oneshot::channel();
         worker
-            .submit("long-runner", move || async move {
-                std::future::pending::<()>().await;
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            .try_submit("first", || async move {
+                started.send(()).unwrap();
+                std::future::pending().await
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(LIMIT, waiting).await.unwrap().unwrap();
+        assert_eq!(
+            worker.task_status("first").await.unwrap(),
+            Some(TaskStatus::Running)
+        );
+        (runtime, worker)
+    }
+
+    #[tokio::test]
+    async fn invalid_concurrency_returns_an_error_before_startup() {
+        let mut runtime = ActonApp::launch_async().await;
+        let count = runtime.actor_count();
+        let config = BackgroundWorkerConfig {
+            max_concurrent_tasks: Semaphore::MAX_PERMITS + 1,
+            ..Default::default()
+        };
+        assert!(BackgroundWorker::spawn(&mut runtime, &config)
+            .await
+            .is_err());
+        assert_eq!(runtime.actor_count(), count);
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_the_running_job_before_releasing_waiters() {
+        let (mut runtime, worker) = worker_with(BackgroundWorkerConfig::default()).await;
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (guard, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        worker
+            .try_submit("job", || async move {
+                let _guard = guard;
+                started.send(()).unwrap();
+                std::future::pending().await
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(LIMIT, waiting).await.unwrap().unwrap();
+
+        assert_eq!(
+            worker.task_status("job").await.unwrap(),
+            Some(TaskStatus::Running)
+        );
+        let mut waiter = Box::pin(worker.wait_for_task("job"));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        runtime.shutdown_all().await.unwrap();
+
+        assert_eq!(waiter.await.unwrap(), Some(TaskStatus::Cancelled));
+        assert_eq!(
+            dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_idle_worker_rejects_late_work_and_cancels_cleanup() {
+        let mut runtime = ActonApp::launch_async().await;
+        let mut agent = runtime.new_actor::<BackgroundWorkerState>();
+        let receipt = Arc::new(std::sync::OnceLock::new());
+        let capture = receipt.clone();
+        agent.before_start(move |actor| {
+            capture.set(actor.model.cleanup.clone().unwrap()).unwrap();
+            Reply::ready()
+        });
+        let worker = BackgroundWorker::start(
+            agent,
+            &BackgroundWorkerConfig {
+                cleanup_interval_secs: 3600,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        runtime.shutdown_all().await.unwrap();
+
+        assert!(matches!(
+            receipt.get().unwrap().settled(),
+            Some(ScheduledSendOutcome::Cancelled | ScheduledSendOutcome::Abandoned)
+        ));
+        let (ran, signalled) = tokio::sync::oneshot::channel();
+        let result = worker
+            .try_submit("late", || async move {
+                ran.send(()).unwrap();
                 Ok(())
             })
             .await;
+        assert_eq!(result, Err(TaskSubmissionError::Stopped));
+        assert!(signalled.await.is_err());
 
-        // shutdown_all runs before_stop, which cancels the root token and then
-        // waits on the tracker. If cancellation did not reach the task this
-        // would block until the 5s timeout instead of returning promptly.
-        runtime.shutdown_all().await.unwrap();
+        let (ran, signalled) = tokio::sync::oneshot::channel();
+        worker
+            .submit("late-legacy", || async move {
+                ran.send(()).unwrap();
+                Ok(())
+            })
+            .await;
+        assert!(signalled.await.is_err());
+        assert!(worker.task_count().await.is_err());
+    }
 
-        assert!(
-            !observed_cancel.load(std::sync::atomic::Ordering::SeqCst),
-            "the task body should have been cancelled, not run to completion"
+    #[tokio::test]
+    async fn one_way_requests_do_not_reply_to_the_workers_own_inbox() {
+        let mut runtime = ActonApp::launch_async().await;
+        let mut agent = runtime.new_actor::<BackgroundWorkerState>();
+        // Count any accidental self-deliveries without relying on a race
+        // between a reply and another sender filling the last inbox slot.
+        let replies = Arc::new(Semaphore::new(0));
+        let cleanup_replies = replies.clone();
+        agent.mutate_on_sync::<usize>(move |_, _| cleanup_replies.add_permits(1));
+        let waiter_replies = replies.clone();
+        agent.mutate_on_sync::<Option<TaskStatusResponse>>(move |_, _| {
+            waiter_replies.add_permits(1);
+        });
+        let worker = BackgroundWorker::start(agent, &BackgroundWorkerConfig::default())
+            .await
+            .unwrap();
+        worker.try_submit("job", || async { Ok(()) }).await.unwrap();
+        assert_eq!(
+            worker.wait_for_task("job").await.unwrap(),
+            Some(TaskStatus::Completed)
         );
+
+        worker
+            .handle()
+            .send(WaitForTask {
+                task_id: "job".into(),
+            })
+            .await;
+        worker.handle().send(CleanupFinishedTasks).await;
+        assert_eq!(worker.task_count().await.unwrap(), 0);
+        assert_eq!(worker.cleanup_finished_tasks().await.unwrap(), 0);
+        assert_eq!(replies.available_permits(), 0);
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_more_jobs_than_inbox_slots() {
+        let mut runtime = ActonApp::launch_async().await;
+        let config = ActorConfig::new_with_name("small-worker")
+            .unwrap()
+            .with_inbox_capacity(1);
+        let agent = runtime.new_actor_with_config::<BackgroundWorkerState>(config);
+        let worker = BackgroundWorker::start(
+            agent,
+            &BackgroundWorkerConfig {
+                task_shutdown_timeout_secs: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let started = Arc::new(Semaphore::new(0));
+        let mut guards = Vec::new();
+        for index in 0..16 {
+            let signal = started.clone();
+            let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+            guards.push(dropped);
+            worker
+                .try_submit(index.to_string(), || async move {
+                    let _guard = guard;
+                    signal.add_permits(1);
+                    std::future::pending().await
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(LIMIT, started.acquire_many(16))
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        tokio::time::timeout(LIMIT, worker.handle().stop())
+            .await
+            .unwrap()
+            .unwrap();
+        for mut guard in guards {
+            assert_eq!(
+                guard.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+        }
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_completed_results_blocked_behind_stop() {
+        #[derive(Clone, Debug)]
+        struct Pause;
+        let mut runtime = ActonApp::launch_async().await;
+        let config = ActorConfig::new_with_name("busy-worker")
+            .unwrap()
+            .with_inbox_capacity(1);
+        let mut agent = runtime.new_actor_with_config::<BackgroundWorkerState>(config);
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let pause_signal = paused.clone();
+        let resume_signal = resume.clone();
+        agent.mutate_on::<Pause>(move |_, _| {
+            pause_signal.notify_one();
+            let resume = resume_signal.clone();
+            Reply::pending(async move { resume.notified().await })
+        });
+        let worker = BackgroundWorker::start(agent, &BackgroundWorkerConfig::default())
+            .await
+            .unwrap();
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, waiting) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        worker
+            .try_submit("job", || async move {
+                started.send(()).unwrap();
+                waiting.await?;
+                done.send(()).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(LIMIT, ready).await.unwrap().unwrap();
+        // Ensure TaskStarted has freed the only slot before polling the
+        // waiter once. The paused actor cannot admit a blocked send.
+        assert_eq!(
+            worker.task_status("job").await.unwrap(),
+            Some(TaskStatus::Running)
+        );
+
+        let mut waiter = Box::pin(worker.wait_for_task("job"));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        worker.handle().send(Pause).await;
+        tokio::time::timeout(LIMIT, paused.notified())
+            .await
+            .unwrap();
+        // Put the stop signal in the only available slot before the work
+        // finishes, so the runner cannot deliver the result as a message.
+        let mut stop = Box::pin(worker.handle().stop());
+        assert!(futures::poll!(&mut stop).is_pending());
+        release.send(()).unwrap();
+        tokio::time::timeout(LIMIT, finished)
+            .await
+            .unwrap()
+            .unwrap();
+        resume.notify_one();
+
+        tokio::time::timeout(LIMIT, stop).await.unwrap().unwrap();
+        assert_eq!(waiter.await.unwrap(), Some(TaskStatus::Completed));
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_are_rejected_even_at_capacity_until_cleanup() {
+        let (mut runtime, worker) = worker_with(single_slot()).await;
+        worker
+            .try_submit("same", std::future::pending)
+            .await
+            .unwrap();
+
+        let duplicate = TaskSubmissionError::DuplicateId("same".to_owned());
+        let second = worker.try_submit("same", || async { Ok(()) });
+        assert_eq!(
+            tokio::time::timeout(LIMIT, second).await.unwrap(),
+            Err(duplicate.clone())
+        );
+        assert_eq!(
+            worker.cancel("same").await.unwrap(),
+            Some(TaskStatus::Cancelled)
+        );
+        assert_eq!(
+            worker.try_submit("same", || async { Ok(()) }).await,
+            Err(duplicate)
+        );
+        assert_eq!(worker.cleanup_finished_tasks().await.unwrap(), 1);
+        worker
+            .try_submit("same", || async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.wait_for_task("same").await.unwrap(),
+            Some(TaskStatus::Completed)
+        );
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_submissions_of_one_id_grant_one_ticket() {
+        let (mut runtime, worker) = worker_with(BackgroundWorkerConfig::default()).await;
+        let pair = tokio::join!(
+            worker.try_submit("one", std::future::pending),
+            worker.try_submit("one", std::future::pending)
+        );
+        let duplicate = Err(TaskSubmissionError::DuplicateId("one".to_owned()));
+        assert!(pair == (Ok(()), duplicate.clone()) || pair == (duplicate, Ok(())));
+        assert_eq!(worker.task_count().await.unwrap(), 1);
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_submission_can_be_cancelled_without_a_free_slot() {
+        let (mut runtime, worker) = worker_at_capacity().await;
+        let (ran, signal) = tokio::sync::oneshot::channel();
+        let mut pending = Box::pin(worker.try_submit("second", || async move {
+            ran.send(()).unwrap();
+            Ok(())
+        }));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(
+            worker.task_status("second").await.unwrap(),
+            Some(TaskStatus::Pending)
+        );
+        assert_eq!(
+            worker.cancel("second").await.unwrap(),
+            Some(TaskStatus::Cancelled)
+        );
+        assert_eq!(pending.await, Err(TaskSubmissionError::Cancelled));
+        assert!(signal.await.is_err());
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_pending_submission_frees_its_id() {
+        let (mut runtime, worker) = worker_at_capacity().await;
+        let mut pending = Box::pin(worker.try_submit("second", std::future::pending));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(
+            worker.task_status("second").await.unwrap(),
+            Some(TaskStatus::Pending)
+        );
+        drop(pending);
+        assert!(worker.wait_for_task("second").await.unwrap().is_none());
+        assert_eq!(worker.task_count().await.unwrap(), 1);
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_unblocks_pending_submission_without_running_it() {
+        let (mut runtime, worker) = worker_at_capacity().await;
+        let (ran, signal) = tokio::sync::oneshot::channel();
+        let mut pending = Box::pin(worker.try_submit("second", || async move {
+            ran.send(()).unwrap();
+            Ok(())
+        }));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(
+            worker.task_status("second").await.unwrap(),
+            Some(TaskStatus::Pending)
+        );
+        runtime.shutdown_all().await.unwrap();
+        assert_eq!(pending.await, Err(TaskSubmissionError::Stopped));
+        assert!(signal.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn panics_on_creation_and_poll_release_the_permit_and_fail_the_task() {
+        let (mut runtime, worker) = worker_with(single_slot()).await;
+        worker
+            .try_submit("creation", || -> std::future::Ready<anyhow::Result<()>> {
+                panic!("panic during future construction")
+            })
+            .await
+            .unwrap();
+        let second = worker.try_submit("poll", || async { panic!("panic during poll") });
+        tokio::time::timeout(LIMIT, second).await.unwrap().unwrap();
+        for task in ["creation", "poll"] {
+            let status = tokio::time::timeout(LIMIT, worker.wait_for_task(task))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(status, Some(TaskStatus::Failed(_))));
+        }
+        assert_eq!(worker.cleanup_finished_tasks().await.unwrap(), 2);
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn job_can_use_its_tokio_drivers_and_a_send_only_future() {
+        let (mut runtime, worker) = worker_with(BackgroundWorkerConfig::default()).await;
+        let io = tokio::runtime::Handle::current().id();
+        let count = std::cell::Cell::new(2_u32);
+        worker
+            .try_submit("io", move || async move {
+                tokio::time::sleep(Duration::ZERO).await;
+                assert_eq!(tokio::runtime::Handle::current().id(), io);
+                assert_eq!(count.get(), 2);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.wait_for_task("io").await.unwrap(),
+            Some(TaskStatus::Completed)
+        );
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn periodic_tick_drops_only_terminal_records() {
+        let (mut runtime, worker) = worker_with(BackgroundWorkerConfig::default()).await;
+        let clock = Arc::new(ManualClock::new());
+        let handle = worker.handle().with_clock(clock.clone());
+        let timer = schedule_cleanup(&handle, 5).unwrap();
+        worker
+            .try_submit("done", || async { Ok(()) })
+            .await
+            .unwrap();
+        worker
+            .try_submit("active", std::future::pending)
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.wait_for_task("done").await.unwrap(),
+            Some(TaskStatus::Completed)
+        );
+        assert_eq!(worker.task_count().await.unwrap(), 2);
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            tokio::time::timeout(LIMIT, timer.wait_for_deliveries(1))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!worker.has_task("done").await.unwrap());
+        assert!(worker.has_task("active").await.unwrap());
+        timer.cancel();
+        runtime.shutdown_all().await.unwrap();
     }
 }

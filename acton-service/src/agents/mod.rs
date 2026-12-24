@@ -16,15 +16,29 @@
 //! Users don't need to know agents exist - they just work behind the scenes.
 
 mod background_worker;
+mod io_context;
 mod messages;
 mod pool;
+
+pub(crate) use io_context::IoContext;
+
+/// A direct `handle.send` routes any reply back into the receiver's own
+/// mailbox. Only answer an `ask` or another actor with its own return route.
+/// Waiting for space in our own inbox can deadlock a mutating handler.
+pub(crate) fn external_reply(
+    reply: acton_reactive::prelude::OutboundEnvelope,
+) -> Option<acton_reactive::prelude::OutboundEnvelope> {
+    (reply.recipient().as_ref() != Some(&reply.reply_to())).then_some(reply)
+}
 
 // ============================================================================
 // Public exports - types users may actually need
 // ============================================================================
 
 // Background worker - users can use this for managed background tasks
-pub use background_worker::{BackgroundWorker, BackgroundWorkerConfig, TaskStatus};
+pub use background_worker::{
+    BackgroundWorker, BackgroundWorkerConfig, TaskStatus, TaskSubmissionError,
+};
 
 // Health status types - users may want to check aggregated health
 pub use messages::{
