@@ -253,11 +253,8 @@ impl ActorExtensions {
 
     /// Get an [`ActorHandle`] for a registered actor extension.
     ///
-    /// Returns `None` if no actor of type `A` was registered, and also while a
-    /// supervised actor is between incarnations — a restart replaces the actor,
-    /// and a handle to the previous one would silently address a corpse. The
-    /// handle is resolved per call for that reason; hold the result only for as
-    /// long as you need it, and re-resolve rather than caching it.
+    /// Each call resolves the current handle. Returns `None` if the extension
+    /// is unregistered, restarting, stopped, or retired during shutdown.
     pub fn get<A: ActorExtension>(&self) -> Option<ActorHandle> {
         self.inner.as_ref()?.get(&TypeId::of::<A>())?.current()
     }

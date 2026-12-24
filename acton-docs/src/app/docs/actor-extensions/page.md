@@ -128,6 +128,8 @@ The service creates a `OneForOne` supervisor for extensions. When one child stop
 
 Override `fn restart_policy() -> RestartPolicy` in your `ActorExtension` implementation to choose a different policy. `state.supervised_actor::<Counter>()` exposes the child's status. A restart creates a new handle and runs `configure` again on a default model. Restore any durable state the actor needs and subscribe again in `after_start`.
 
+During shutdown the service retires each extension before stopping its supervisor. Even a `Permanent` extension stays stopped. If you keep a clone of the application state, `state.actor::<Counter>()` returns `None` after retirement and the supervised child's status is `Retired`.
+
 ## Broker Subscriptions
 
 `broadcast` sends an event to the broker. `broker.ask(FlushBroadcasts)` waits for earlier broadcasts to reach subscriber inboxes. To check processing, follow the flush with a request to the subscriber, as the counter example does. A detached task launched from `after_start` needs its own readiness signal.

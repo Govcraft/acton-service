@@ -401,10 +401,9 @@ where
     /// according to their
     /// [`restart_policy`](crate::extensions::ActorExtension::restart_policy).
     ///
-    /// Returns `None` if no actor of type `A` was registered, and also during
-    /// the window in which a supervised actor is being restarted. A restart
-    /// creates a new actor, so the handle is resolved on each call rather than
-    /// cached — treat it as short-lived and re-resolve per request.
+    /// Returns `None` for an unregistered extension, during a restart, or once
+    /// the service retires the extension during shutdown. A restart replaces
+    /// the handle, so resolve it again for each request.
     ///
     /// # Example
     ///
