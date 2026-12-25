@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [acton-service-v0.48.0] - 2026-12-24
-
 Acton Reactive 12 now manages service startup, supervised extensions, pool
 readiness and shutdown. Review the [migration notes](docs/semver-analysis.md)
 before deploying, especially if you use automatic key rotation or audit retention.
@@ -86,6 +84,8 @@ before deploying, especially if you use automatic key rotation or audit retentio
 - PASETO and NATS still depend on `curve25519-dalek` 4.1.3. Use stable Rust
   as recommended by [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
   for this version. The affected backend in 4.1.3 is nightly-only.
+  The [CI advisory check](docs/ci.md#advisory-checks) verifies the stable
+  compiler and the locked package before applying this workaround.
 - The audit configuration documents remaining exceptions, including the
   optional `libsql` TLS stack and build-time `zip` 3 in `utoipa-swagger-ui` (#185).
 
