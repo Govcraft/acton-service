@@ -144,6 +144,20 @@ build/install remains opt-in, its freshness includes shared source and embedded
 templates, and release-cli was retired because its inherited workspace version
 could bump service packages. Local security tasks use CI's full dependency scope.
 
+## Advisory checks
+
+Run `python3 scripts/ci/advisories.py` to reproduce the release checks, or
+`task audit` and `task deny` individually. The unmodified Cargo configurations
+still flag [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html).
+The CI helper applies RustSec's stable compiler workaround only to the
+reviewed `curve25519-dalek` 4.1.3 package, which PASETO and NATS still require.
+It verifies the compiler, package checksum and every other version of this
+crate before running either tool. The 5.x path must resolve to at least 5.1.0.
+
+The exception is temporary. When the lockfile no longer contains 4.1.3, both
+tools run without the exception. Remove the workaround after the upstream
+dependencies have moved to patched releases.
+
 ## Component packages
 
 The public `acton-service` facade retains its existing module paths, feature

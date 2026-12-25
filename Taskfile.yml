@@ -78,7 +78,7 @@ tasks:
   audit:
     desc: Run cargo-audit to check for known vulnerabilities
     cmds:
-      - cargo audit
+      - python3 scripts/ci/advisories.py audit
 
   deny:
     desc: Run cargo-deny checks (advisories, licenses, bans, sources)
@@ -92,7 +92,7 @@ tasks:
       Requires:
       - cargo-deny installed (cargo install cargo-deny)
     cmds:
-      - cargo deny --all-features check {{.CLI_ARGS | default "all"}}
+      - python3 scripts/ci/advisories.py deny {{.CLI_ARGS | default "all"}}
 
   sbom:
     desc: Generate CycloneDX SBOM in JSON format
