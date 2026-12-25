@@ -213,7 +213,14 @@ def select(
     docs = any(p.startswith("acton-docs/") or p == "Cargo.toml" for p in paths)
     security = any(
         Path(p).name in {"Cargo.toml", "Cargo.lock"}
-        or p in {"deny.toml", ".cargo/audit.toml"}
+        or p
+        in {
+            "deny.toml",
+            ".cargo/audit.toml",
+            ".github/workflows/security-audit.yml",
+            "scripts/ci/advisories.py",
+            "rust-toolchain.toml",
+        }
         for p in paths
     )
     tooling = any(p.startswith((".github/workflows/", "scripts/ci/")) for p in paths)

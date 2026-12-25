@@ -80,6 +80,11 @@ impl AuditStorage for TursoAuditStorage {
             .await
             .map_err(Into::into)
     }
+    async fn purge_batch(&self, ids: &[crate::audit::AuditEventId]) -> Result<u64, Error> {
+        acton_service_audit::storage::AuditStorage::purge_batch(&self.0, ids)
+            .await
+            .map_err(Into::into)
+    }
     async fn purge_before(&self, _cutoff: DateTime<Utc>) -> Result<u64, Error> {
         acton_service_audit::storage::AuditStorage::purge_before(&self.0, _cutoff)
             .await

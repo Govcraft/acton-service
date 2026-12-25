@@ -1,5 +1,8 @@
 #![cfg(feature = "clickhouse")]
 
+#[path = "common/audit_retention.rs"]
+mod audit_retention;
+
 use acton_service::{
     audit::{
         storage::{clickhouse_impl::ClickHouseAuditStorage, AuditStorage, AuditVerification},
@@ -95,4 +98,5 @@ async fn clickhouse_audit_persists_and_detects_corruption() {
         storage.verify_chain(1).await.expect("detect corruption"),
         Some(2)
     );
+    audit_retention::assert_exact_batch(&storage, &events).await;
 }

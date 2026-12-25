@@ -20,7 +20,7 @@ Deploy acton-service applications using Docker with optimized multi-stage builds
 The recommended Dockerfile uses a multi-stage build to separate compilation from runtime, reducing image size and attack surface:
 
 ```dockerfile
-FROM rust:1.84-slim as builder
+FROM rust:1.99-slim-bookworm AS builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release
@@ -63,7 +63,7 @@ curl http://localhost:8080/api/v1/hello
 Always use specific version tags instead of `latest` for production deployments:
 
 ```dockerfile
-FROM rust:1.84-slim as builder
+FROM rust:1.99-slim-bookworm AS builder
 # ...
 FROM debian:bookworm-slim
 ```
@@ -147,7 +147,7 @@ docker buildx build \
 Use layer caching to speed up builds:
 
 ```dockerfile
-FROM rust:1.84-slim as builder
+FROM rust:1.99-slim-bookworm AS builder
 WORKDIR /app
 
 # Copy only Cargo files first

@@ -35,9 +35,7 @@ jobs:
           tool: cargo-audit,cargo-deny,cargo-cyclonedx
           fallback: none
       - name: Check dependency advisories and policy
-        run: |
-          cargo audit
-          cargo deny --all-features check advisories licenses bans sources
+        run: python scripts/ci/advisories.py
       - name: Generate SBOM
         run: cargo cyclonedx --manifest-path Cargo.toml --format json --all --all-features --target all
       - uses: actions/upload-artifact@v7

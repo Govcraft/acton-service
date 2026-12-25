@@ -9,7 +9,8 @@
 use acton_reactive::prelude::Request;
 
 /// Health status of a pool
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
     /// Pool is healthy and operational
     Healthy,
@@ -69,142 +70,16 @@ impl Request for WaitForPoolReady {
     type Response = ComponentHealth;
 }
 
-// =============================================================================
-// Internal messages for pool connection state management
-// These are sent by spawned connection tasks back to the agent
-// =============================================================================
-
-/// Internal message sent when a database pool connects successfully
-#[cfg(feature = "database")]
+/// Published after a newly connected client is available through AppState.
 #[derive(Clone, Debug)]
-pub(crate) struct DatabasePoolConnected {
-    pub pool: sqlx::PgPool,
-}
-
-/// Internal message sent when a database pool connection fails
-#[cfg(feature = "database")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct DatabasePoolConnectionFailed {
-    pub error: String,
-}
-
-/// Internal message sent when the SQL Server pool connects successfully.
-#[cfg(feature = "mssql")]
-#[derive(Clone, Debug)]
-pub(crate) struct MssqlPoolConnected {
-    pub pool: crate::mssql::MssqlPool,
-}
-
-/// Internal message sent when the SQL Server pool connection fails.
-#[cfg(feature = "mssql")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct MssqlPoolConnectionFailed {
-    pub error: String,
-}
-
-/// Internal message sent when a Redis pool connects successfully
-#[cfg(feature = "cache")]
-#[derive(Clone, Debug)]
-pub(crate) struct RedisPoolConnected {
-    pub pool: deadpool_redis::Pool,
-}
-
-/// Internal message sent when a Redis pool connection fails
-#[cfg(feature = "cache")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RedisPoolConnectionFailed {
-    pub error: String,
-}
-
-/// Internal message sent when a NATS client connects successfully
-#[cfg(feature = "events")]
-#[derive(Clone, Debug)]
-pub(crate) struct NatsClientConnected {
-    pub client: async_nats::Client,
-}
-
-/// Internal message sent when a NATS client connection fails
-#[cfg(feature = "events")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct NatsClientConnectionFailed {
-    pub error: String,
-}
-
-/// Internal message sent when a Turso database connects successfully
-#[cfg(feature = "turso")]
-#[derive(Clone, Debug)]
-pub(crate) struct TursoDbConnected {
-    pub db: std::sync::Arc<libsql::Database>,
-}
-
-/// Internal message sent when a Turso database connection fails
-#[cfg(feature = "turso")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TursoDbConnectionFailed {
-    pub error: String,
-}
-
-/// Internal message sent when a SurrealDB client connects successfully
-#[cfg(feature = "surrealdb")]
-#[derive(Clone, Debug)]
-pub(crate) struct SurrealDbConnected {
-    pub client: std::sync::Arc<crate::surrealdb_backend::SurrealClient>,
-}
-
-/// Internal message sent when a SurrealDB client connection fails
-#[cfg(feature = "surrealdb")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SurrealDbConnectionFailed {
-    pub error: String,
-}
-
-/// Internal message sent when a ClickHouse client connects successfully
-#[cfg(feature = "clickhouse")]
-#[derive(Clone)]
-pub(crate) struct ClickHouseClientConnected {
-    pub client: clickhouse::Client,
-}
-
-#[cfg(feature = "clickhouse")]
-impl std::fmt::Debug for ClickHouseClientConnected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClickHouseClientConnected").finish()
-    }
-}
-
-/// Internal message sent when a ClickHouse client connection fails
-#[cfg(feature = "clickhouse")]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ClickHouseClientConnectionFailed {
-    pub error: String,
+pub struct PoolReady {
+    /// Name used by the pool health protocol.
+    pub name: &'static str,
 }
 
 // =============================================================================
 // Background Worker Agent messages
 // =============================================================================
-
-/// Internal message: a task has been accepted and should be tracked
-///
-/// Sent before the task is spawned so the agent can never receive a
-/// [`TaskCompleted`] for an ID it has not registered.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RegisterTask {
-    /// The task ID being registered
-    pub task_id: String,
-    /// Token that cancels this task specifically
-    pub cancellation_token: tokio_util::sync::CancellationToken,
-}
-
-/// Internal message: a task reached a terminal state
-///
-/// Sent by the spawned task itself, so status has exactly one writer.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TaskCompleted {
-    /// The task ID that finished
-    pub task_id: String,
-    /// The status it finished in
-    pub status: super::background_worker::TaskStatus,
-}
 
 /// Message to cancel a running background task
 #[derive(Clone, Debug, Default)]

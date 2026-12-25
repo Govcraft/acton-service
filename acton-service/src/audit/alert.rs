@@ -1,8 +1,8 @@
 //! Audit alert hooks
 //!
 //! Provides a trait for receiving audit storage failure alerts (storage
-//! unreachable, storage recovered). Notifications are dispatched via
-//! `tokio::spawn` so they never block audit event processing.
+//! unreachable, storage recovered). Each hook consumes events
+//! from a bounded queue in admission order.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Events emitted when audit storage health changes
 ///
-/// Dispatched to [`AuditAlertHook`] handlers via fire-and-forget
-/// `tokio::spawn`, so handlers should be lightweight and non-blocking.
+/// Dispatched to [`AuditAlertHook`] handlers through bounded, ordered queues.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AuditAlertEvent {
@@ -69,8 +68,7 @@ pub enum AuditAlertEvent {
 pub trait AuditAlertHook: Send + Sync + 'static {
     /// Called when audit storage health changes
     ///
-    /// This method is invoked inside `tokio::spawn`, so it will not
-    /// block audit event processing. Implementations should handle their
-    /// own errors internally (log and continue).
+    /// Handle delivery errors internally. A slow callback delays only this
+    /// hook, and its queue skips new events when full.
     async fn on_alert(&self, event: AuditAlertEvent);
 }

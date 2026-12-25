@@ -237,6 +237,9 @@ impl ClickHouseHealth {
 /// Overall pool health summary
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolHealthSummary {
+    /// Connection phase for each configured agent, including pending and failed dials.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub initialization: std::collections::BTreeMap<String, crate::agents::HealthStatus>,
     /// Database pool health
     #[cfg(feature = "database")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,6 +281,7 @@ impl PoolHealthSummary {
     /// Create a new pool health summary
     pub fn new() -> Self {
         Self {
+            initialization: Default::default(),
             #[cfg(feature = "database")]
             database: None,
             #[cfg(feature = "mssql")]
@@ -366,7 +370,12 @@ impl PoolHealthSummary {
             }
         };
 
-        database_healthy
+        self.initialization.values().all(|phase| {
+            matches!(
+                phase,
+                crate::agents::HealthStatus::Healthy | crate::agents::HealthStatus::Degraded
+            )
+        }) && database_healthy
             && cache_healthy
             && events_healthy
             && turso_healthy

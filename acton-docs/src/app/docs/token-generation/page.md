@@ -240,6 +240,39 @@ let lifetime = generator.default_lifetime();
 
 ---
 
+## Signing Key Rotation
+
+Enable `auth` and a primary database feature (`database`, `mssql`, `turso` or `surrealdb`). The service waits for that database, creates or resumes the service's signing keys and publishes an initial key snapshot before `try_build()` returns. Automatic rotation uses PASETO v4.local or JWT HS256. Other algorithms remain available with static keys.
+
+```toml
+[auth.key_rotation]
+enabled = true
+rotation_period_secs = 86400
+check_interval_secs = 60
+drain_grace_period_secs = 300
+```
+
+Before upgrading a service that already uses rotation, check for more than one active key per service and reconcile duplicates. PostgreSQL, SQL Server and Turso enforce this with the `idx_signing_keys_active` unique index. SurrealDB uses the `signing_key_heads` table. Apply the schema changes ahead of deployment or allow the service to create them at startup.
+
+Both `rotation_period_secs` and `check_interval_secs` must be positive. If you configure `bootstrap_key_path` for the first startup, supply exactly 32 raw bytes. Once the store has an active key, the manager reuses it.
+
+The service installs the manager on its configured HTTP and gRPC validators. Pass the same manager to the generator your application creates.
+
+```rust
+let keys = state.key_manager().cloned()
+    .ok_or_else(|| anyhow::anyhow!("Signing key rotation is unavailable"))?;
+let generator = generator.with_key_manager(keys);
+let token = generator.generate_token(&claims)?;
+```
+
+A generator with a manager requires an active key. It writes the key ID into the PASETO footer or JWT header. Verification of a named token uses only the corresponding active or unexpired draining key. A token without a key ID can still use the configured static key.
+
+`TokenValidator::validate_token` reads the last published snapshot synchronously. `validate_token_async` can consult the database when a peer has rotated keys. Custom authorization code must also await `check_revocation`. Call `manager.rotate().await?` to request an immediate rotation and wait for the resulting snapshot.
+
+The previous signing key drains for the longer of the configured access lifetime and enabled refresh lifetime, plus `drain_grace_period_secs`. Set those lifetimes to cover the tokens your application issues, including any custom expiry. The manager checks the persisted deadline on reads even between maintenance runs.
+
+Custom `KeyRotationStorage` implementations need atomic `replace_active_key` and `set_missing_drain_deadline` for older rows that lack a deadline. Implement `retire_expired_for` when multiple services share one store.
+
 ## Refresh Tokens
 
 Refresh tokens enable long-lived sessions without storing long-lived access tokens. The framework implements automatic rotation and reuse detection.

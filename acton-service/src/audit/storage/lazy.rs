@@ -1,17 +1,9 @@
 //! Lazily-resolved audit storage
 //!
-//! Connection pool agents connect *asynchronously* — [`ServiceBuilder::build`] spawns
-//! them and returns before the pool is established (see `agents::pool`, which writes
-//! the pool into shared state from a spawned task). Any attempt to read a connected
-//! pool at builder time therefore observes `None` and would permanently latch a
-//! storage-less audit logger.
-//!
-//! [`LazyAuditStorage`] closes that gap: it holds the *shared handle* rather than a
-//! connected client, and resolves the concrete backend on first use. Schema
-//! initialization (append-only DDL) runs exactly once, on that first successful
-//! resolution.
-//!
-//! [`ServiceBuilder::build`]: crate::service_builder::ServiceBuilder::build
+//! A pool may still be connecting when the audit actor starts. The actor
+//! waits for the shared handle to become available before loading the
+//! persisted chain. The first successful resolution initializes the schema
+//! once for all callers.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -47,8 +39,8 @@ pub(crate) trait InitializableStorage: AuditStorage + Sized + 'static {
 
 /// Audit storage that resolves its backend once the connection pool is available.
 ///
-/// Before the pool connects, every operation fails with a clear "not yet connected"
-/// error, which the audit agent treats as retryable rather than fatal.
+/// Before the pool connects, a direct operation reports that it is unavailable.
+/// The audit actor waits for the pool's readiness reply before schema setup.
 pub struct LazyAuditStorage<S: InitializableStorage> {
     shared: SharedConn<S::Conn>,
     resolved: RwLock<Option<Arc<S>>>,
@@ -144,6 +136,10 @@ impl<S: InitializableStorage> AuditStorage for LazyAuditStorage<S> {
         limit: usize,
     ) -> Result<Vec<AuditEvent>, Error> {
         self.resolve().await?.query_before(cutoff, limit).await
+    }
+
+    async fn purge_batch(&self, ids: &[crate::audit::AuditEventId]) -> Result<u64, Error> {
+        self.resolve().await?.purge_batch(ids).await
     }
 
     async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {

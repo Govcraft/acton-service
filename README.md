@@ -99,7 +99,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-acton-service = "0.46"
+acton-service = "0.48"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -442,7 +442,7 @@ password in the connection string:
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["mssql"] }
+acton-service = { version = "0.48", features = ["mssql"] }
 ```
 
 Then select integrated authentication in the service configuration:
@@ -462,7 +462,7 @@ proxy and forward identity only over an allowlisted mTLS connection:
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["windows-auth"] }
+acton-service = { version = "0.48", features = ["windows-auth"] }
 ```
 
 Configure the trusted proxy and its exact group-to-role mappings in the service
@@ -609,7 +609,7 @@ Defaults: `http`, `observability`, `crypto-aws-lc-rs`. Enable only what you need
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["grpc", "database", "cache"] }
+acton-service = { version = "0.48", features = ["grpc", "database", "cache"] }
 ```
 
 **Transports & protocols**
@@ -680,13 +680,13 @@ acton-service = { version = "0.46", features = ["grpc", "database", "cache"] }
 | Feature | Description |
 |---|---|
 | `crypto-aws-lc-rs` | aws-lc-rs rustls provider (default, FIPS 140-3 capable) |
-| `crypto-ring` | ring rustls provider (no C toolchain requirement) |
+| `crypto-ring` | ring rustls provider (opt-in) |
 
 Or use `full` to enable everything (with PostgreSQL as the database backend):
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", features = ["full"] }
+acton-service = { version = "0.48", features = ["full"] }
 ```
 
 See the [Feature Flags guide](https://govcraft.github.io/acton-service/docs/feature-flags) for a decision tree.
@@ -698,21 +698,22 @@ crypto provider. `aws-lc-rs` is FIPS 140-3 capable (via its `fips` feature),
 aligned with rustls 0.23+, tonic 0.14+, and sqlx 0.8+, and faster than `ring`
 on server hardware.
 
-To use `ring` instead — for example, in environments without a C toolchain
-that `aws-lc-rs` requires at build time:
+Use `crypto-ring` if your target requires ring. Rustls
+[deprecated its ring constructor in 0.23.48](https://github.com/rustls/rustls/releases/tag/v/0.23.48).
+The workspace tests this option with Rustls 0.23.47.
 
 ```toml
 [dependencies]
-acton-service = { version = "0.46", default-features = false, features = [
+acton-service = { version = "0.48", default-features = false, features = [
     "http",
     "observability",
     "crypto-ring",
 ] }
 ```
 
-Exactly one of `crypto-aws-lc-rs` (default) or `crypto-ring` must be enabled;
-the build fails with a `compile_error!` otherwise. The chosen provider is
-installed automatically when the TLS listener starts. Binaries that drive
+Enable exactly one of `crypto-aws-lc-rs` (default) or `crypto-ring`. The TLS
+listener installs the chosen provider unless the application has already
+installed one. Binaries that drive
 `reqwest`, `sqlx`, or `tonic` TLS clients without using the framework's TLS
 listener should call `acton_service::crypto::ensure_default_crypto_provider()`
 once from `main`.
@@ -819,7 +820,7 @@ acton-service is built on production-proven Rust libraries:
 - **Events**: [async-nats](https://github.com/nats-io/nats.rs) - NATS client
 - **Tokens**: [rusty_paseto](https://github.com/rrrodzilla/rusty_paseto) - PASETO implementation
 - **Observability**: [OpenTelemetry](https://github.com/open-telemetry/opentelemetry-rust) - Distributed tracing
-- **Concurrency**: [acton-reactive](https://github.com/Govcraft/acton-reactive) - Actor-based background workers
+- **Concurrency** uses [Acton Reactive 12](https://github.com/Govcraft/acton-reactive) for supervised extensions, connection startup, background jobs, audit delivery, key rotation and WebSocket rooms. See the [runtime and migration guide](https://govcraft.github.io/acton-service/docs/reactive-architecture).
 
 Design principles:
 
@@ -880,7 +881,7 @@ acton-service is built on tokio and axum, which are known for excellent performa
 ### Docker
 
 ```dockerfile
-FROM rust:1.84-slim as builder
+FROM rust:1.99-slim-bookworm AS builder
 WORKDIR /app
 COPY . .
 RUN cargo build --release

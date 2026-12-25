@@ -7,28 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Acton Reactive 12 now manages service startup, supervised extensions, pool
+readiness and shutdown. Review the [migration notes](docs/semver-analysis.md)
+before deploying, especially if you use automatic key rotation or audit retention.
+
 ### Breaking
 
 - `jsonwebtoken` is upgraded from 10 to 12. `Error::Jwt` wraps
   `jsonwebtoken::errors::Error`, so code that names or matches that type must
   depend on `jsonwebtoken` 12. HMAC key constructors in 12 return `Result`;
   acton-service maps those failures to `Error::Jwt`.
+- The workspace uses Acton Reactive 12 and `acton-tokio` 12. Update any direct
+  Acton dependency used with service handles. The service prelude exposes
+  `ActorRequest` and `ActorBroadcaster` to avoid gRPC and WebSocket name collisions.
+- The service and audit crates now use `mti` 2, matching `acton-ern` 4.
+  Update direct `mti` dependencies when using `RequestId::inner()`,
+  `RequestId::into_inner()` or the underlying ID parse errors. Existing TypeID
+  strings and UUID storage values keep their format.
+- Actor-backed services require a multi-threaded Tokio host. `try_build()` rejects
+  duplicate extension types, failed required eager connections and key rotation
+  without a working primary store. Audit logging defaults to enabled with `audit`.
+- Pool `*_lock()` accessors return read-only `PoolReader` views. Read an owned
+  snapshot with `read().await` or use the client accessor directly. Add
+  `initialization` to complete `PoolHealthSummary` literals.
+- `SharedRoomManager` is an `ActorHandle`. Room sends and registry broadcasts
+  skip a recipient's newest message when its queue is full. Use typed `ask`
+  requests for admission and delivery counts.
+- A task ID remains reserved until its terminal record is removed. Use
+  `try_submit` to handle rejection, then `wait_for_task` for completion.
+- Automatic signing key rotation uses PASETO v4.local or JWT HS256. A named
+  token must match an unexpired key. A rotation-enabled generator fails if
+  no active signing key is available. Unnamed legacy tokens retain static validation.
+- Custom storage backends need `AuditStorage::purge_batch` for retention,
+  `KeyRotationStorage::replace_active_key` for atomic rotation and
+  `set_missing_drain_deadline` for legacy rows. Multi-service stores should
+  implement `retire_expired_for` to scope retirement to one service.
+- Resolve duplicate active keys per service before applying the unique
+  `idx_signing_keys_active` index on PostgreSQL, SQL Server or Turso, or
+  initializing `signing_key_heads` on SurrealDB. Set positive rotation and
+  check intervals. An optional initial bootstrap key must be 32 raw bytes.
+
+### Changed
+
+- The service owns its actor executor and supervises extensions independently.
+  Startup waits for extension subscriptions. Failed startup, failed bind,
+  cancellation and dropped services also stop their actors.
+- TLS clients, servers and certificate verifiers use the installed Rustls
+  provider explicitly, preserving an application's existing provider selection.
+- Pool agents publish connected clients, report connecting or failed states,
+  and cancel pending connections on shutdown. Supplied state retains its clients.
+- Audit startup awaits the selected pool's readiness reply. An injected
+  PostgreSQL pool also enables persistence without a configured database URL.
+  The audit mailbox bounds admission. `try_log` reports rejection and `flush`
+  waits for earlier accepted writes and exports. Shutdown drains the writer
+  before closing pools. Retention archives and purges the same exact IDs.
+  Identical archive retries verify the existing file. Changed batches may overlap.
+- Account, lockout and audit alert hooks use one bounded queue per handler.
+  Use `shutdown_notifications` to drain application-owned services before exit.
 
 ### Security
 
-- `rustls` floor raised to 0.23.46 for RUSTSEC-2026-0346, -0347, -0348 and
+- `rustls` floor raised to 0.23.47 for RUSTSEC-2026-0346, -0347, -0348 and
   -0349, and `webpki-roots` to 1.0.12 for RUSTSEC-2026-0381. The lockfile also
   moves `rustls-webpki` to 0.103.16+ (RUSTSEC-2026-0382), `quinn-proto` and
   `quinn-udp` (RUSTSEC-2026-0338 to -0342, -0523, -0524, -0538), `ctutils`
   (RUSTSEC-2026-0385), `pulldown-cmark` (RUSTSEC-2026-0414, -0433) and
   `webpki-root-certs` (RUSTSEC-2026-0383) to patched releases.
-- `jsonwebtoken` 12 moves the JWT RustCrypto backend to `p256`/`p384` 0.14,
-  removing that path to `crypto-bigint` 0.5 (RUSTSEC-2026-0387).
-- Advisories with no non-breaking fix are ignored with recorded rationale:
-  `rustls` 0.22 and `rustls-webpki` 0.102 reached only through optional
-  `libsql` (no upstream release on rustls 0.23 yet), `crypto-bigint` 0.5 on the
-  non-Linux RustCrypto SAML backend (#184), build-time `zip` 3.0 in
-  `utoipa-swagger-ui` (#185), and unmaintained `chrono`.
+- Updated `cookie` to 0.18.3 and `url` to 2.5.9. The workspace now uses
+  `rusty_paseto` 0.10.2, `serde_json` 1.0.157 and `curve25519-dalek` 5.1.0
+  on the 5.x dependency path.
+- `jsonwebtoken` 12 and `saml-rs` 0.11 remove the remaining paths to
+  `crypto-bigint` 0.5 and its RUSTSEC-2026-0387 exception. SAML retains
+  signed assertions, required audience restrictions, signed responses for
+  CBC encryption and the RustCrypto decryption opt-in. Login also checks the
+  exact RelayState and applies the earlier of the session and assertion expiries.
+- PASETO and NATS still depend on `curve25519-dalek` 4.1.3. Use stable Rust
+  as recommended by [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+  for this version. The affected backend in 4.1.3 is nightly-only.
+  The [CI advisory check](docs/ci.md#advisory-checks) verifies the stable
+  compiler and the locked package before applying this workaround.
+- The audit configuration documents remaining exceptions, including the
+  optional `libsql` TLS stack and build-time `zip` 3 in `utoipa-swagger-ui` (#185).
 
 ## [acton-service-v0.47.0] - 2026-10-07
 

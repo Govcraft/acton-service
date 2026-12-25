@@ -241,29 +241,20 @@ impl PasetoGenerator {
 
         // If a key manager is configured, use the active signing key from rotation
         if let Some(ref km) = self.key_manager {
-            let cached_key = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(km.get_signing_key())
-            })?;
-
-            if let Some(cached) = cached_key {
-                let footer_json = json!({"kid": cached.kid}).to_string();
-                return match self.key.as_ref() {
-                    PasetoGeneratorKey::V4Local { .. } => self.generate_v4_local_with_footer(
-                        &to_32_byte_array(&cached.key_material)?,
-                        &payload,
-                        &footer_json,
-                    ),
-                    PasetoGeneratorKey::V4Public { .. } => self.generate_v4_public_with_footer(
-                        &to_64_byte_array(&cached.key_material)?,
-                        &payload,
-                        &footer_json,
-                    ),
-                };
-            }
-            // No active key in rotation system; fall through to static key
-            tracing::warn!(
-                "key rotation enabled but no active signing key found, using static key"
-            );
+            let cached = km
+                .cached_signing_key()?
+                .ok_or_else(|| Error::Internal("key rotation has no active signing key".into()))?;
+            let footer_json = json!({"kid": cached.kid}).to_string();
+            return match self.key.as_ref() {
+                PasetoGeneratorKey::V4Local { .. } => self.generate_v4_local_with_footer(
+                    &to_32_byte_array(&cached.key_material)?,
+                    &payload,
+                    &footer_json,
+                ),
+                PasetoGeneratorKey::V4Public { .. } => Err(Error::Internal(
+                    "PASETO key rotation requires v4.local".into(),
+                )),
+            };
         }
 
         // Generate the token based on static key type
@@ -430,16 +421,6 @@ fn to_32_byte_array(bytes: &[u8]) -> Result<[u8; 32], Error> {
     bytes.try_into().map_err(|_| {
         Error::Internal(format!(
             "key material must be exactly 32 bytes, got {}",
-            bytes.len()
-        ))
-    })
-}
-
-/// Convert a byte slice to a 64-byte array, returning an error if the length is wrong
-fn to_64_byte_array(bytes: &[u8]) -> Result<[u8; 64], Error> {
-    bytes.try_into().map_err(|_| {
-        Error::Internal(format!(
-            "key material must be exactly 64 bytes, got {}",
             bytes.len()
         ))
     })

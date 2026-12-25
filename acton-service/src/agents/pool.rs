@@ -1,1570 +1,364 @@
-//! Pool agent implementations for reactive connection management
+//! A single startup protocol for every connection driver.
 //!
-//! These agents manage connection pools using the actor pattern, providing
-//! automatic reconnection, health monitoring, and graceful shutdown.
-//!
-//! ## Shared State Architecture
-//!
-//! Pool agents receive a shared `Arc<RwLock<Option<Pool>>>` reference during spawn.
-//! When the pool connects, the agent updates this shared storage, allowing
-//! `AppState::db()` etc. to access pools directly without message passing overhead.
-//!
-//! ## Pattern: Spawn and Send Message
-//!
-//! Because acton-reactive requires `Send + Sync` futures for handlers, but
-//! database/cache/event connection futures are typically only `Send`, we use
-//! the "spawn and send message to self" pattern:
-//!
-//! 1. Spawn the non-Sync connection work with `tokio::spawn`
-//! 2. Send a message to self when the connection completes
-//! 3. Handle that message in a `mutate_on` handler to update agent state
-//!
-//! ## Asking about connection state
-//!
-//! Every pool agent answers two requests:
-//!
-//! - [`GetPoolHealth`](super::messages::GetPoolHealth) samples the current
-//!   state, which is `Connecting` while the first attempt is still in flight.
-//! - [`WaitForPoolReady`](super::messages::WaitForPoolReady) parks until that
-//!   attempt settles, then answers with the result.
-//!
-//! The distinction matters because of the spawn pattern above: the connection
-//! result is produced on a spawned task, so it is not yet in the mailbox when
-//! `spawn` returns. A sampling ask right after startup therefore races the
-//! connection and reports `Connecting`; only `WaitForPoolReady` is a barrier.
+//! A tracked task dials outside the mailbox. Only the actor publishes the
+//! client, answers parked readiness requests, and withdraws it on shutdown.
 
-// ============================================================================
-// Shared health reporting
-// ============================================================================
-
-#[cfg(any(
-    feature = "database",
-    feature = "cache",
-    feature = "events",
-    feature = "turso",
-    feature = "surrealdb",
-    feature = "clickhouse",
-    feature = "mssql"
-))]
-use super::messages::{GetPoolHealth, WaitForPoolReady};
-
-/// Build the answer to a [`GetPoolHealth`](super::messages::GetPoolHealth) ask.
-///
-/// Kept as a free function so all six pool agents describe themselves the same
-/// way, and so the mapping from agent state to health is testable without
-/// standing up an actor.
-#[cfg(any(
-    feature = "database",
-    feature = "cache",
-    feature = "events",
-    feature = "turso",
-    feature = "surrealdb",
-    feature = "clickhouse",
-    feature = "mssql"
-))]
-fn pool_health(
-    name: &str,
-    connected: bool,
-    connecting: bool,
-    last_error: Option<&str>,
-) -> super::messages::ComponentHealth {
-    use super::messages::{ComponentHealth, HealthStatus};
-
-    let (status, message) = if connected {
-        (HealthStatus::Healthy, "connected".to_string())
-    } else if connecting {
-        (HealthStatus::Connecting, "connecting".to_string())
-    } else {
-        (
-            HealthStatus::Unhealthy,
-            last_error.unwrap_or("not connected").to_string(),
-        )
-    };
-
-    ComponentHealth {
-        name: name.to_string(),
-        status,
-        message,
-    }
-}
-
-#[cfg(any(
-    feature = "database",
-    feature = "mssql",
-    feature = "cache",
-    feature = "events",
-    feature = "turso",
-    feature = "surrealdb",
-    feature = "clickhouse"
-))]
-use acton_reactive::prelude::*;
-#[cfg(any(
-    feature = "database",
-    feature = "mssql",
-    feature = "cache",
-    feature = "events",
-    feature = "turso",
-    feature = "surrealdb",
-    feature = "clickhouse"
-))]
-use std::sync::Arc;
-#[cfg(any(
-    feature = "database",
-    feature = "mssql",
-    feature = "cache",
-    feature = "events",
-    feature = "turso",
-    feature = "surrealdb",
-    feature = "clickhouse"
-))]
+use super::{ComponentHealth, GetPoolHealth, HealthStatus, IoContext, PoolReady, WaitForPoolReady};
+use crate::error::Result;
+use acton_reactive::{prelude::*, runtime::sync::CancellationToken};
+use futures::FutureExt;
+use std::{fmt, panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::RwLock;
 
-// ============================================================================
-// Microsoft SQL Server Pool Agent
-// ============================================================================
-
-#[cfg(feature = "mssql")]
-use super::messages::{MssqlPoolConnected, MssqlPoolConnectionFailed};
-#[cfg(all(feature = "mssql", not(feature = "database")))]
-use tokio_util::sync::CancellationToken;
-
-#[cfg(feature = "mssql")]
-pub type SharedMssqlPool = Arc<RwLock<Option<crate::mssql::MssqlPool>>>;
-
-#[cfg(feature = "mssql")]
-#[derive(Debug, Default)]
-pub struct MssqlPoolState {
-    pub pool: Option<crate::mssql::MssqlPool>,
-    pub config: Option<crate::config::DatabaseConfig>,
-    pub connecting: bool,
-    pub shared_pool: Option<SharedMssqlPool>,
-    pub last_error: Option<String>,
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-    pub cancel_token: Option<CancellationToken>,
-}
-
-/// Agent-managed Microsoft SQL Server pool lifecycle.
-#[cfg(feature = "mssql")]
-pub struct MssqlPoolAgent;
-
-#[cfg(feature = "mssql")]
-impl MssqlPoolAgent {
-    pub async fn spawn(
-        runtime: &mut ActorRuntime,
-        config: crate::config::DatabaseConfig,
-        shared_pool: Option<SharedMssqlPool>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<MssqlPoolState>();
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_pool = shared_pool;
-        agent.model.cancel_token = Some(CancellationToken::new());
-        agent.mutate_on::<MssqlPoolConnected>(|agent, envelope| {
-            let pool = envelope.message().pool.clone();
-            agent.model.pool = Some(pool.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            let shared = agent.model.shared_pool.clone();
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-            let health = pool_health("mssql", true, false, None);
-            Reply::pending(async move {
-                if let Some(shared) = shared {
-                    *shared.write().await = Some(pool);
-                }
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-        agent.mutate_on::<MssqlPoolConnectionFailed>(|agent, envelope| {
-            agent.model.connecting = false;
-            agent.model.last_error = Some(envelope.message().error.clone());
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-            let health = pool_health("mssql", false, false, agent.model.last_error.as_deref());
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-            let health = pool_health(
-                "mssql",
-                agent.model.pool.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "mssql",
-                agent.model.pool.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let token = agent.model.cancel_token.clone();
-            let handle = agent.handle().clone();
-            if let Some(config) = config { tokio::spawn(async move {
-                tokio::select! {
-                    () = async { if let Some(token) = token { token.cancelled().await } } => handle.send(MssqlPoolConnectionFailed { error: "connection cancelled during shutdown".to_string() }).await,
-                    result = crate::mssql::create_pool(&config) => match result {
-                        Ok(pool) => handle.send(MssqlPoolConnected { pool }).await,
-                        Err(error) => handle.send(MssqlPoolConnectionFailed { error: error.to_string() }).await,
-                    }
-                }
-            }); }
-            Reply::ready()
-        });
-        agent.before_stop(|agent| {
-            if let Some(token) = &agent.model.cancel_token {
-                token.cancel();
-            }
-            Reply::ready()
-        });
-        Ok(agent.start().await)
-    }
-}
-
-// ============================================================================
-// Database Pool Agent
-// ============================================================================
-
-#[cfg(feature = "database")]
-use super::messages::{DatabasePoolConnected, DatabasePoolConnectionFailed};
-#[cfg(feature = "database")]
-use tokio_util::sync::CancellationToken;
-
-/// Shared pool storage type for database connections
-#[cfg(feature = "database")]
-pub type SharedDbPool = Arc<RwLock<Option<sqlx::PgPool>>>;
-
-/// State for the database pool agent
-#[cfg(feature = "database")]
-#[derive(Debug, Default)]
-pub struct DatabasePoolState {
-    /// The underlying PostgreSQL connection pool
-    pub pool: Option<sqlx::PgPool>,
-    /// Configuration for the database connection
-    pub config: Option<crate::config::DatabaseConfig>,
-    /// Whether the agent is currently attempting to connect
-    pub connecting: bool,
-    /// Shared storage that AppState reads from directly
-    pub shared_pool: Option<SharedDbPool>,
-    /// Reason the last connection attempt failed, reported via `GetPoolHealth`
-    pub last_error: Option<String>,
-    /// Callers parked in `WaitForPoolReady` until the first attempt settles
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-    /// Cancellation token for graceful shutdown during connection retries
-    pub cancel_token: Option<CancellationToken>,
-}
-
-/// Agent-based PostgreSQL connection pool manager
-///
-/// This agent manages a database connection pool using message passing
-/// instead of shared mutable state. Benefits include:
-///
-/// - **No lock contention**: Pool access via shared state with minimal locking
-/// - **Automatic connection**: Connection established on agent start
-/// - **Health monitoring**: Broadcasts health status via message broker
-/// - **Graceful shutdown**: Pool closed on agent stop
-#[cfg(feature = "database")]
-pub struct DatabasePoolAgent;
-
-#[cfg(feature = "database")]
-impl DatabasePoolAgent {
-    /// Spawn a new database pool agent with the given configuration
-    ///
-    /// The agent will immediately begin connecting to the database.
-    /// Subscribe to [`PoolReady`] events to be notified when the pool is available.
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The agent runtime to spawn into
-    /// * `config` - Database connection configuration
-    /// * `shared_pool` - Shared storage that will be updated when the pool connects.
-    ///   `AppState::db()` reads the pool directly from this storage.
-    pub async fn spawn(
-        runtime: &mut ActorRuntime,
-        config: crate::config::DatabaseConfig,
-        shared_pool: Option<SharedDbPool>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<DatabasePoolState>();
-
-        // Create cancellation token for graceful shutdown during connection retries
-        let cancel_token = CancellationToken::new();
-
-        // Initialize state before starting
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_pool = shared_pool;
-        agent.model.cancel_token = Some(cancel_token);
-
-        // Handle pool connected message (sent from spawned task)
-        agent.mutate_on::<DatabasePoolConnected>(|agent, envelope| {
-            let pool = envelope.message().pool.clone();
-            agent.model.pool = Some(pool.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            // Everyone parked in WaitForPoolReady is released here, in
-            // the same handler that records the success.
-            let health = pool_health("database", true, false, None);
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            // Update shared storage if configured
-            let shared_pool = agent.model.shared_pool.clone();
-
-            Reply::pending(async move {
-                // Update shared storage for direct AppState access
-                if let Some(shared) = shared_pool {
-                    *shared.write().await = Some(pool);
-                    tracing::info!("Database pool connected and stored in shared state");
-                } else {
-                    tracing::info!("Database pool connected (no shared state)");
-                }
-
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Handle pool connection failed message
-        agent.mutate_on::<DatabasePoolConnectionFailed>(|agent, envelope| {
-            let error_msg = envelope.message().error.clone();
-            agent.model.connecting = false;
-            tracing::error!("Database pool connection failed: {}", error_msg);
-            // Kept rather than only logged, so `GetPoolHealth` can say
-            // why the pool is down instead of merely that it is.
-            agent.model.last_error = Some(error_msg);
-
-            let health = pool_health("database", false, false, agent.model.last_error.as_deref());
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Park a caller until the first connection attempt settles. `mutate_on`
-        // because parking writes the model, and because the answer must not
-        // overtake the Connected/Failed message that produces it.
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-
-            let health = pool_health(
-                "database",
-                agent.model.pool.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Answer health asks. Read-only, so `act_on`.
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "database",
-                agent.model.pool.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Initialize connection on startup using spawn pattern
-        // NOTE: We spawn the task but DON'T await it here. The task sends messages
-        // back to the agent when it completes. This allows before_stop to run
-        // immediately when shutdown is requested, which cancels the token and
-        // causes the spawned task to exit via tokio::select!.
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let cancel_token = agent.model.cancel_token.clone();
-            let self_handle = agent.handle().clone();
-
-            if let Some(cfg) = config {
-                tracing::info!("Database pool agent starting, connecting to database...");
-
-                // Spawn the connection work - it will send a message back when done
-                tokio::spawn(async move {
-                    // Race connection against cancellation
-                    tokio::select! {
-                        biased;
-
-                        // Cancellation branch - triggered by before_stop
-                        () = async {
-                            if let Some(ref token) = cancel_token {
-                                token.cancelled().await;
-                            } else {
-                                // No token, never cancel via this branch
-                                std::future::pending::<()>().await;
-                            }
-                        } => {
-                            tracing::info!("Database connection cancelled during shutdown");
-                            self_handle
-                                .send(DatabasePoolConnectionFailed {
-                                    error: "Connection cancelled during shutdown".to_string(),
-                                })
-                                .await;
-                        }
-
-                        // Connection branch
-                        result = crate::database::create_pool(&cfg) => {
-                            match result {
-                                Ok(pool) => {
-                                    self_handle.send(DatabasePoolConnected { pool }).await;
-                                }
-                                Err(e) => {
-                                    self_handle
-                                        .send(DatabasePoolConnectionFailed {
-                                            error: e.to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            Reply::ready()
-        });
-
-        // Graceful cleanup on shutdown
-        agent.before_stop(|agent| {
-            let pool = agent.model.pool.clone();
-            let cancel_token = agent.model.cancel_token.clone();
-            Reply::pending(async move {
-                // Cancel any ongoing connection retries first
-                if let Some(token) = cancel_token {
-                    token.cancel();
-                    tracing::debug!("Database connection retry cancelled");
-                }
-
-                if let Some(p) = pool {
-                    tracing::info!("Database pool agent stopping, closing connections...");
-                    // sqlx 0.8's `Pool::close()` returns a `Send` but not `Sync`
-                    // future. `before_stop` requires the awaited future to be
-                    // `Send + Sync`, so we offload the non-Sync work onto a
-                    // tokio task whose `JoinHandle` is itself `Send + Sync`.
-                    let _ = tokio::spawn(async move { p.close().await }).await;
-                    tracing::info!("Database pool closed");
-                }
-            })
-        });
-
-        let handle = agent.start().await;
-        Ok(handle)
-    }
-}
-
-// ============================================================================
-// Redis Pool Agent
-// ============================================================================
-
-#[cfg(feature = "cache")]
-use super::messages::{RedisPoolConnected, RedisPoolConnectionFailed};
-
-/// Shared pool storage type for Redis connections
-#[cfg(feature = "cache")]
-pub type SharedRedisPool = Arc<RwLock<Option<deadpool_redis::Pool>>>;
-
-/// State for the Redis pool agent
-#[cfg(feature = "cache")]
-#[derive(Debug, Default)]
-pub struct RedisPoolState {
-    /// The underlying Redis connection pool
-    pub pool: Option<deadpool_redis::Pool>,
-    /// Configuration for the Redis connection
-    pub config: Option<crate::config::RedisConfig>,
-    /// Whether the agent is currently attempting to connect
-    pub connecting: bool,
-    /// Shared storage that AppState reads from directly
-    pub shared_pool: Option<SharedRedisPool>,
-    /// Reason the last connection attempt failed, reported via `GetPoolHealth`
-    pub last_error: Option<String>,
-    /// Callers parked in `WaitForPoolReady` until the first attempt settles
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-}
-
-/// Agent-based Redis connection pool manager
-///
-/// Similar to [`DatabasePoolAgent`], this agent manages a Redis connection
-/// pool with automatic connection and graceful shutdown.
-#[cfg(feature = "cache")]
-pub struct RedisPoolAgent;
-
-#[cfg(feature = "cache")]
-impl RedisPoolAgent {
-    /// Spawn a new Redis pool agent with the given configuration
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The agent runtime to spawn into
-    /// * `config` - Redis connection configuration
-    /// * `shared_pool` - Shared storage that will be updated when the pool connects.
-    pub async fn spawn(
-        runtime: &mut ActorRuntime,
-        config: crate::config::RedisConfig,
-        shared_pool: Option<SharedRedisPool>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<RedisPoolState>();
-
-        // Initialize state before starting
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_pool = shared_pool;
-
-        // Handle pool connected message
-        agent.mutate_on::<RedisPoolConnected>(|agent, envelope| {
-            let pool = envelope.message().pool.clone();
-            agent.model.pool = Some(pool.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            // Everyone parked in WaitForPoolReady is released here, in
-            // the same handler that records the success.
-            let health = pool_health("cache", true, false, None);
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            // Update shared storage if configured
-            let shared_pool = agent.model.shared_pool.clone();
-
-            Reply::pending(async move {
-                // Update shared storage for direct AppState access
-                if let Some(shared) = shared_pool {
-                    *shared.write().await = Some(pool);
-                    tracing::info!("Redis pool connected and stored in shared state");
-                } else {
-                    tracing::info!("Redis pool connected (no shared state)");
-                }
-
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Handle pool connection failed message
-        agent.mutate_on::<RedisPoolConnectionFailed>(|agent, envelope| {
-            let error_msg = envelope.message().error.clone();
-            agent.model.connecting = false;
-            tracing::error!("Redis pool connection failed: {}", error_msg);
-            // Kept rather than only logged, so `GetPoolHealth` can say
-            // why the pool is down instead of merely that it is.
-            agent.model.last_error = Some(error_msg);
-
-            let health = pool_health("cache", false, false, agent.model.last_error.as_deref());
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Park a caller until the first connection attempt settles. `mutate_on`
-        // because parking writes the model, and because the answer must not
-        // overtake the Connected/Failed message that produces it.
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-
-            let health = pool_health(
-                "cache",
-                agent.model.pool.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Answer health asks. Read-only, so `act_on`.
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "cache",
-                agent.model.pool.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Initialize connection on startup
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let self_handle = agent.handle().clone();
-
-            Reply::pending(async move {
-                if let Some(cfg) = config {
-                    tracing::info!("Redis pool agent starting, connecting to Redis...");
-
-                    let result =
-                        tokio::spawn(async move { crate::cache::create_pool(&cfg).await }).await;
-
-                    match result {
-                        Ok(Ok(pool)) => {
-                            self_handle.send(RedisPoolConnected { pool }).await;
-                        }
-                        Ok(Err(e)) => {
-                            self_handle
-                                .send(RedisPoolConnectionFailed {
-                                    error: e.to_string(),
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            self_handle
-                                .send(RedisPoolConnectionFailed {
-                                    error: format!("Connection task panicked: {}", e),
-                                })
-                                .await;
-                        }
-                    }
-                }
-            })
-        });
-
-        // Cleanup on shutdown
-        agent.before_stop(|_agent| {
-            Reply::pending(async move {
-                tracing::info!("Redis pool agent stopping");
-            })
-        });
-
-        let handle = agent.start().await;
-        Ok(handle)
-    }
-}
-
-// ============================================================================
-// NATS Pool Agent
-// ============================================================================
-
-#[cfg(feature = "events")]
-use super::messages::{NatsClientConnected, NatsClientConnectionFailed};
-
-/// Shared client storage type for NATS connections
-#[cfg(feature = "events")]
-pub type SharedNatsClient = Arc<RwLock<Option<async_nats::Client>>>;
-
-/// State for the NATS pool agent
-#[cfg(feature = "events")]
-#[derive(Debug, Default)]
-pub struct NatsPoolState {
-    /// The underlying NATS client
-    pub client: Option<async_nats::Client>,
-    /// Configuration for the NATS connection
-    pub config: Option<crate::config::NatsConfig>,
-    /// Whether the agent is currently attempting to connect
-    pub connecting: bool,
-    /// Shared storage that AppState reads from directly
-    pub shared_client: Option<SharedNatsClient>,
-    /// Reason the last connection attempt failed, reported via `GetPoolHealth`
-    pub last_error: Option<String>,
-    /// Callers parked in `WaitForPoolReady` until the first attempt settles
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-}
-
-/// Agent-based NATS client manager
-///
-/// Manages a NATS client connection with automatic connection and graceful shutdown.
-#[cfg(feature = "events")]
-pub struct NatsPoolAgent;
-
-#[cfg(feature = "events")]
-impl NatsPoolAgent {
-    /// Spawn a new NATS pool agent with the given configuration
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The agent runtime to spawn into
-    /// * `config` - NATS connection configuration
-    /// * `shared_client` - Shared storage that will be updated when the client connects.
-    pub async fn spawn(
-        runtime: &mut ActorRuntime,
-        config: crate::config::NatsConfig,
-        shared_client: Option<SharedNatsClient>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<NatsPoolState>();
-
-        // Initialize state before starting
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_client = shared_client;
-
-        // Handle client connected message
-        agent.mutate_on::<NatsClientConnected>(|agent, envelope| {
-            let client = envelope.message().client.clone();
-            agent.model.client = Some(client.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            // Everyone parked in WaitForPoolReady is released here, in
-            // the same handler that records the success.
-            let health = pool_health("events", true, false, None);
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            // Update shared storage if configured
-            let shared_client = agent.model.shared_client.clone();
-
-            Reply::pending(async move {
-                // Update shared storage for direct AppState access
-                if let Some(shared) = shared_client {
-                    *shared.write().await = Some(client);
-                    tracing::info!("NATS client connected and stored in shared state");
-                } else {
-                    tracing::info!("NATS client connected (no shared state)");
-                }
-
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Handle client connection failed message
-        agent.mutate_on::<NatsClientConnectionFailed>(|agent, envelope| {
-            let error_msg = envelope.message().error.clone();
-            agent.model.connecting = false;
-            tracing::error!("NATS client connection failed: {}", error_msg);
-            // Kept rather than only logged, so `GetPoolHealth` can say
-            // why the pool is down instead of merely that it is.
-            agent.model.last_error = Some(error_msg);
-
-            let health = pool_health("events", false, false, agent.model.last_error.as_deref());
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Park a caller until the first connection attempt settles. `mutate_on`
-        // because parking writes the model, and because the answer must not
-        // overtake the Connected/Failed message that produces it.
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-
-            let health = pool_health(
-                "events",
-                agent.model.client.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Answer health asks. Read-only, so `act_on`.
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "events",
-                agent.model.client.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Initialize connection on startup
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let self_handle = agent.handle().clone();
-
-            Reply::pending(async move {
-                if let Some(cfg) = config {
-                    tracing::info!("NATS pool agent starting, connecting to NATS...");
-
-                    let result =
-                        tokio::spawn(async move { crate::events::create_client(&cfg).await }).await;
-
-                    match result {
-                        Ok(Ok(client)) => {
-                            self_handle.send(NatsClientConnected { client }).await;
-                        }
-                        Ok(Err(e)) => {
-                            self_handle
-                                .send(NatsClientConnectionFailed {
-                                    error: e.to_string(),
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            self_handle
-                                .send(NatsClientConnectionFailed {
-                                    error: format!("Connection task panicked: {}", e),
-                                })
-                                .await;
-                        }
-                    }
-                }
-            })
-        });
-
-        // Close client on shutdown
-        agent.before_stop(|agent| {
-            let client = agent.model.client.clone();
-            Reply::pending(async move {
-                if let Some(c) = client {
-                    tracing::info!("NATS pool agent stopping, closing connection...");
-                    drop(c);
-                    tracing::info!("NATS client closed");
-                }
-            })
-        });
-
-        let handle = agent.start().await;
-        Ok(handle)
-    }
-}
-
-// ============================================================================
-// Turso Database Agent
-// ============================================================================
-
-#[cfg(feature = "turso")]
-use super::messages::{TursoDbConnected, TursoDbConnectionFailed};
-#[cfg(all(feature = "turso", not(feature = "database")))]
-use tokio_util::sync::CancellationToken;
-
-/// Shared database storage type for Turso/libsql connections
-#[cfg(feature = "turso")]
-pub type SharedTursoDb = Arc<RwLock<Option<Arc<libsql::Database>>>>;
-
-/// State for the Turso database agent
-#[cfg(feature = "turso")]
-#[derive(Debug, Default)]
-pub struct TursoDbState {
-    /// The underlying libsql database (wrapped in Arc since Database doesn't implement Clone)
-    pub db: Option<Arc<libsql::Database>>,
-    /// Configuration for the Turso connection
-    pub config: Option<crate::config::TursoConfig>,
-    /// Whether the agent is currently attempting to connect
-    pub connecting: bool,
-    /// Shared storage that AppState reads from directly
-    pub shared_db: Option<SharedTursoDb>,
-    /// Reason the last connection attempt failed, reported via `GetPoolHealth`
-    pub last_error: Option<String>,
-    /// Callers parked in `WaitForPoolReady` until the first attempt settles
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-    /// Cancellation token for graceful shutdown during connection retries
-    pub cancel_token: Option<CancellationToken>,
-}
-
-/// Agent-based Turso/libsql database manager
-///
-/// This agent manages a Turso database connection using message passing
-/// instead of shared mutable state. Benefits include:
-///
-/// - **No lock contention**: Database access via shared state with minimal locking
-/// - **Automatic connection**: Connection established on agent start
-/// - **Graceful shutdown**: Database closed on agent stop
-#[cfg(feature = "turso")]
-pub struct TursoDbAgent;
-
-#[cfg(feature = "turso")]
-impl TursoDbAgent {
-    /// Spawn a new Turso database agent with the given configuration
-    ///
-    /// The agent will immediately begin connecting to the database.
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The agent runtime to spawn into
-    /// * `config` - Turso connection configuration
-    /// * `shared_db` - Shared storage that will be updated when the database connects.
-    ///   `AppState::turso()` reads the database directly from this storage.
-    pub async fn spawn(
-        runtime: &mut ActorRuntime,
-        config: crate::config::TursoConfig,
-        shared_db: Option<SharedTursoDb>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<TursoDbState>();
-
-        // Create cancellation token for graceful shutdown during connection retries
-        let cancel_token = CancellationToken::new();
-
-        // Initialize state before starting
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_db = shared_db;
-        agent.model.cancel_token = Some(cancel_token);
-
-        // Handle database connected message (sent from spawned task)
-        agent.mutate_on::<TursoDbConnected>(|agent, envelope| {
-            let db = envelope.message().db.clone();
-            agent.model.db = Some(db.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            // Everyone parked in WaitForPoolReady is released here, in
-            // the same handler that records the success.
-            let health = pool_health("turso", true, false, None);
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            // Update shared storage if configured
-            let shared_db = agent.model.shared_db.clone();
-
-            Reply::pending(async move {
-                // Update shared storage for direct AppState access
-                if let Some(shared) = shared_db {
-                    *shared.write().await = Some(db.clone());
-                    tracing::info!("Turso database connected and stored in shared state");
-                } else {
-                    tracing::info!("Turso database connected (no shared state)");
-                }
-
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Handle database connection failed message
-        agent.mutate_on::<TursoDbConnectionFailed>(|agent, envelope| {
-            let error_msg = envelope.message().error.clone();
-            agent.model.connecting = false;
-            tracing::error!("Turso database connection failed: {}", error_msg);
-            // Kept rather than only logged, so `GetPoolHealth` can say
-            // why the pool is down instead of merely that it is.
-            agent.model.last_error = Some(error_msg);
-
-            let health = pool_health("turso", false, false, agent.model.last_error.as_deref());
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Park a caller until the first connection attempt settles. `mutate_on`
-        // because parking writes the model, and because the answer must not
-        // overtake the Connected/Failed message that produces it.
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-
-            let health = pool_health(
-                "turso",
-                agent.model.db.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Answer health asks. Read-only, so `act_on`.
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "turso",
-                agent.model.db.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Initialize connection on startup using spawn pattern
-        // NOTE: We spawn the task but DON'T await it here. The task sends messages
-        // back to the agent when it completes. This allows before_stop to run
-        // immediately when shutdown is requested, which cancels the token and
-        // causes the spawned task to exit via tokio::select!.
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let cancel_token = agent.model.cancel_token.clone();
-            let self_handle = agent.handle().clone();
-
-            if let Some(cfg) = config {
-                tracing::info!(
-                    "Turso database agent starting, connecting to database (mode={:?})...",
-                    cfg.mode
-                );
-
-                // Spawn the connection work - it will send a message back when done
-                tokio::spawn(async move {
-                    // Race connection against cancellation
-                    tokio::select! {
-                        biased;
-
-                        // Cancellation branch - triggered by before_stop
-                        () = async {
-                            if let Some(ref token) = cancel_token {
-                                token.cancelled().await;
-                            } else {
-                                // No token, never cancel via this branch
-                                std::future::pending::<()>().await;
-                            }
-                        } => {
-                            tracing::info!("Turso connection cancelled during shutdown");
-                            self_handle
-                                .send(TursoDbConnectionFailed {
-                                    error: "Connection cancelled during shutdown".to_string(),
-                                })
-                                .await;
-                        }
-
-                        // Connection branch
-                        result = crate::turso::create_database(&cfg) => {
-                            match result {
-                                Ok(db) => {
-                                    self_handle.send(TursoDbConnected { db: Arc::new(db) }).await;
-                                }
-                                Err(e) => {
-                                    self_handle
-                                        .send(TursoDbConnectionFailed {
-                                            error: e.to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            Reply::ready()
-        });
-
-        // Graceful cleanup on shutdown
-        agent.before_stop(|agent| {
-            let cancel_token = agent.model.cancel_token.clone();
-            Reply::pending(async move {
-                // Cancel any ongoing connection retries first
-                if let Some(token) = cancel_token {
-                    token.cancel();
-                    tracing::debug!("Turso connection retry cancelled");
-                }
-
-                // Note: libsql::Database doesn't have an explicit close method,
-                // dropping it will close the connection
-                tracing::info!("Turso database agent stopping");
-            })
-        });
-
-        let handle = agent.start().await;
-        Ok(handle)
-    }
-}
-
-// ============================================================================
-// SurrealDB Agent
-// ============================================================================
-
-#[cfg(feature = "surrealdb")]
-use super::messages::{SurrealDbConnected, SurrealDbConnectionFailed};
-#[cfg(all(
-    feature = "surrealdb",
-    not(feature = "database"),
-    not(feature = "turso")
-))]
-use tokio_util::sync::CancellationToken;
-
-/// Shared client storage type for SurrealDB connections
-#[cfg(feature = "surrealdb")]
-pub type SharedSurrealDb = Arc<RwLock<Option<Arc<crate::surrealdb_backend::SurrealClient>>>>;
-
-/// State for the SurrealDB agent
-#[cfg(feature = "surrealdb")]
-#[derive(Debug, Default)]
-pub struct SurrealDbState {
-    /// The underlying SurrealDB client (wrapped in Arc since Surreal doesn't implement Clone)
-    pub client: Option<Arc<crate::surrealdb_backend::SurrealClient>>,
-    /// Configuration for the SurrealDB connection
-    pub config: Option<crate::config::SurrealDbConfig>,
-    /// Whether the agent is currently attempting to connect
-    pub connecting: bool,
-    /// Shared storage that AppState reads from directly
-    pub shared_client: Option<SharedSurrealDb>,
-    /// Reason the last connection attempt failed, reported via `GetPoolHealth`
-    pub last_error: Option<String>,
-    /// Callers parked in `WaitForPoolReady` until the first attempt settles
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-    /// Cancellation token for graceful shutdown during connection retries
-    pub cancel_token: Option<CancellationToken>,
-}
-
-/// Agent-based SurrealDB client manager
-///
-/// This agent manages a SurrealDB connection using message passing
-/// instead of shared mutable state. Benefits include:
-///
-/// - **No lock contention**: Client access via shared state with minimal locking
-/// - **Automatic connection**: Connection established on agent start
-/// - **Graceful shutdown**: Client closed on agent stop
-#[cfg(feature = "surrealdb")]
-pub struct SurrealDbAgent;
-
-#[cfg(feature = "surrealdb")]
-impl SurrealDbAgent {
-    /// Spawn a new SurrealDB agent with the given configuration
-    ///
-    /// The agent will immediately begin connecting to the database.
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The agent runtime to spawn into
-    /// * `config` - SurrealDB connection configuration
-    /// * `shared_client` - Shared storage that will be updated when the client connects.
-    ///   `AppState::surrealdb()` reads the client directly from this storage.
-    pub async fn spawn(
-        runtime: &mut ActorRuntime,
-        config: crate::config::SurrealDbConfig,
-        shared_client: Option<SharedSurrealDb>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<SurrealDbState>();
-
-        // Create cancellation token for graceful shutdown during connection retries
-        let cancel_token = CancellationToken::new();
-
-        // Initialize state before starting
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_client = shared_client;
-        agent.model.cancel_token = Some(cancel_token);
-
-        // Handle client connected message (sent from spawned task)
-        agent.mutate_on::<SurrealDbConnected>(|agent, envelope| {
-            let client = envelope.message().client.clone();
-            agent.model.client = Some(client.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            // Everyone parked in WaitForPoolReady is released here, in
-            // the same handler that records the success.
-            let health = pool_health("surrealdb", true, false, None);
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            // Update shared storage if configured
-            let shared_client = agent.model.shared_client.clone();
-
-            Reply::pending(async move {
-                // Update shared storage for direct AppState access
-                if let Some(shared) = shared_client {
-                    *shared.write().await = Some(client);
-                    tracing::info!("SurrealDB client connected and stored in shared state");
-                } else {
-                    tracing::info!("SurrealDB client connected (no shared state)");
-                }
-
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Handle client connection failed message
-        agent.mutate_on::<SurrealDbConnectionFailed>(|agent, envelope| {
-            let error_msg = envelope.message().error.clone();
-            agent.model.connecting = false;
-            tracing::error!("SurrealDB client connection failed: {}", error_msg);
-            // Kept rather than only logged, so `GetPoolHealth` can say
-            // why the pool is down instead of merely that it is.
-            agent.model.last_error = Some(error_msg);
-
-            let health = pool_health("surrealdb", false, false, agent.model.last_error.as_deref());
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Park a caller until the first connection attempt settles. `mutate_on`
-        // because parking writes the model, and because the answer must not
-        // overtake the Connected/Failed message that produces it.
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-
-            let health = pool_health(
-                "surrealdb",
-                agent.model.client.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Answer health asks. Read-only, so `act_on`.
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "surrealdb",
-                agent.model.client.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Initialize connection on startup using spawn pattern
-        // NOTE: We spawn the task but DON'T await it here. The task sends messages
-        // back to the agent when it completes. This allows before_stop to run
-        // immediately when shutdown is requested, which cancels the token and
-        // causes the spawned task to exit via tokio::select!.
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let cancel_token = agent.model.cancel_token.clone();
-            let self_handle = agent.handle().clone();
-
-            if let Some(cfg) = config {
-                tracing::info!("SurrealDB agent starting, connecting to database...");
-
-                // Spawn the connection work - it will send a message back when done
-                tokio::spawn(async move {
-                    // Race connection against cancellation
-                    tokio::select! {
-                        biased;
-
-                        // Cancellation branch - triggered by before_stop
-                        () = async {
-                            if let Some(ref token) = cancel_token {
-                                token.cancelled().await;
-                            } else {
-                                // No token, never cancel via this branch
-                                std::future::pending::<()>().await;
-                            }
-                        } => {
-                            tracing::info!("SurrealDB connection cancelled during shutdown");
-                            self_handle
-                                .send(SurrealDbConnectionFailed {
-                                    error: "Connection cancelled during shutdown".to_string(),
-                                })
-                                .await;
-                        }
-
-                        // Connection branch
-                        result = crate::surrealdb_backend::create_client(&cfg) => {
-                            match result {
-                                Ok(client) => {
-                                    self_handle.send(SurrealDbConnected { client: Arc::new(client) }).await;
-                                }
-                                Err(e) => {
-                                    self_handle
-                                        .send(SurrealDbConnectionFailed {
-                                            error: e.to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            Reply::ready()
-        });
-
-        // Graceful cleanup on shutdown
-        agent.before_stop(|agent| {
-            let cancel_token = agent.model.cancel_token.clone();
-            Reply::pending(async move {
-                // Cancel any ongoing connection retries first
-                if let Some(token) = cancel_token {
-                    token.cancel();
-                    tracing::debug!("SurrealDB connection retry cancelled");
-                }
-
-                // Note: SurrealDB client doesn't have an explicit close method,
-                // dropping it will close the connection
-                tracing::info!("SurrealDB agent stopping");
-            })
-        });
-
-        let handle = agent.start().await;
-        Ok(handle)
-    }
-}
-
-// ============================================================================
-// ClickHouse Client Agent
-// ============================================================================
-
-#[cfg(feature = "clickhouse")]
-use super::messages::{ClickHouseClientConnected, ClickHouseClientConnectionFailed};
-
-/// Shared client storage type for ClickHouse connections
-#[cfg(feature = "clickhouse")]
-pub type SharedClickHouseClient = Arc<RwLock<Option<clickhouse::Client>>>;
-
-/// State for the ClickHouse client agent
-#[cfg(feature = "clickhouse")]
-#[derive(Default)]
-pub struct ClickHouseClientState {
-    /// The underlying ClickHouse client
-    pub client: Option<clickhouse::Client>,
-    /// Configuration for the ClickHouse connection
-    pub config: Option<crate::config::ClickHouseConfig>,
-    /// Whether the agent is currently attempting to connect
-    pub connecting: bool,
-    /// Shared storage that AppState reads from directly
-    pub shared_client: Option<SharedClickHouseClient>,
-    /// Reason the last connection attempt failed, reported via `GetPoolHealth`
-    pub last_error: Option<String>,
-    /// Callers parked in `WaitForPoolReady` until the first attempt settles
-    pub(crate) ready_waiters: Vec<OutboundEnvelope>,
-}
-
-#[cfg(feature = "clickhouse")]
-impl std::fmt::Debug for ClickHouseClientState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClickHouseClientState")
-            .field("config", &self.config)
-            .field("connecting", &self.connecting)
-            .field("has_client", &self.client.is_some())
+type Storage<C> = Arc<RwLock<Option<C>>>;
+
+#[derive(Clone)]
+struct Connected<C>(std::result::Result<C, String>);
+
+// Client Debug implementations can contain credentials. Some provide none.
+impl<C> fmt::Debug for Connected<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connected")
+            .field("success", &self.0.is_ok())
             .finish()
     }
 }
 
-/// Agent-based ClickHouse client manager
-///
-/// Manages a ClickHouse HTTP client connection with automatic connection
-/// and graceful shutdown. ClickHouse uses an HTTP-based protocol, so there
-/// is no connection pool -- the client itself is lightweight and clonable.
-#[cfg(feature = "clickhouse")]
-pub struct ClickHousePoolAgent;
+#[derive(Debug, Default)]
+struct PoolState {
+    health: ComponentHealth,
+    waiters: Vec<OutboundEnvelope>,
+    stop: CancellationToken,
+}
 
-#[cfg(feature = "clickhouse")]
-impl ClickHousePoolAgent {
-    /// Spawn a new ClickHouse pool agent with the given configuration
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The agent runtime to spawn into
-    /// * `config` - ClickHouse connection configuration
-    /// * `shared_client` - Shared storage that will be updated when the client connects.
-    pub async fn spawn(
+#[async_trait::async_trait]
+pub(crate) trait PoolDriver: Send + Sync + 'static {
+    const NAME: &'static str;
+    type Config: Send + Sync + Clone + 'static;
+    type Client: Send + Sync + Clone + 'static;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client>;
+
+    async fn close(_client: Self::Client) {}
+
+    async fn spawn(
         runtime: &mut ActorRuntime,
-        config: crate::config::ClickHouseConfig,
-        shared_client: Option<SharedClickHouseClient>,
-    ) -> anyhow::Result<ActorHandle> {
-        let mut agent = runtime.new_actor::<ClickHouseClientState>();
+        config: Self::Config,
+        storage: Option<Storage<Self::Client>>,
+    ) -> ActorHandle {
+        let storage = storage.unwrap_or_default();
+        let mut actor = runtime.new_actor::<PoolState>();
+        actor.model.health = ComponentHealth {
+            name: Self::NAME.to_owned(),
+            status: HealthStatus::Connecting,
+            message: "connecting".into(),
+        };
 
-        // Initialize state before starting
-        agent.model.config = Some(config);
-        agent.model.connecting = true;
-        agent.model.shared_client = shared_client;
-
-        // Handle client connected message
-        agent.mutate_on::<ClickHouseClientConnected>(|agent, envelope| {
-            let client = envelope.message().client.clone();
-            agent.model.client = Some(client.clone());
-            agent.model.connecting = false;
-            agent.model.last_error = None;
-            // Everyone parked in WaitForPoolReady is released here, in
-            // the same handler that records the success.
-            let health = pool_health("clickhouse", true, false, None);
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            // Update shared storage if configured
-            let shared_client = agent.model.shared_client.clone();
-
-            Reply::pending(async move {
-                if let Some(shared) = shared_client {
-                    *shared.write().await = Some(client);
-                    tracing::info!("ClickHouse client connected and stored in shared state");
-                } else {
-                    tracing::info!("ClickHouse client connected (no shared state)");
-                }
-
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Handle client connection failed message
-        agent.mutate_on::<ClickHouseClientConnectionFailed>(|agent, envelope| {
-            let error_msg = envelope.message().error.clone();
-            agent.model.connecting = false;
-            tracing::error!("ClickHouse client connection failed: {}", error_msg);
-            // Kept rather than only logged, so `GetPoolHealth` can say
-            // why the pool is down instead of merely that it is.
-            agent.model.last_error = Some(error_msg);
-
-            let health = pool_health(
-                "clickhouse",
-                false,
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            let waiters = std::mem::take(&mut agent.model.ready_waiters);
-
-            Reply::pending(async move {
-                for waiter in waiters {
-                    waiter.send(health.clone()).await;
-                }
-            })
-        });
-
-        // Park a caller until the first connection attempt settles. `mutate_on`
-        // because parking writes the model, and because the answer must not
-        // overtake the Connected/Failed message that produces it.
-        agent.mutate_on::<WaitForPoolReady>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-
-            if agent.model.connecting {
-                agent.model.ready_waiters.push(reply);
-                return Reply::ready();
-            }
-
-            let health = pool_health(
-                "clickhouse",
-                agent.model.client.is_some(),
-                false,
-                agent.model.last_error.as_deref(),
-            );
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Answer health asks. Read-only, so `act_on`.
-        agent.act_on::<GetPoolHealth>(|agent, envelope| {
-            let reply = envelope.reply_envelope();
-            let health = pool_health(
-                "clickhouse",
-                agent.model.client.is_some(),
-                agent.model.connecting,
-                agent.model.last_error.as_deref(),
-            );
-
-            Reply::pending(async move {
-                reply.send(health).await;
-            })
-        });
-
-        // Initialize connection on startup
-        agent.after_start(|agent| {
-            let config = agent.model.config.clone();
-            let self_handle = agent.handle().clone();
-
-            Reply::pending(async move {
-                if let Some(cfg) = config {
-                    tracing::info!("ClickHouse pool agent starting, connecting to ClickHouse...");
-
-                    let result = tokio::spawn(async move {
-                        crate::clickhouse_backend::create_client(&cfg).await
-                    })
-                    .await;
-
-                    match result {
-                        Ok(Ok(client)) => {
-                            self_handle.send(ClickHouseClientConnected { client }).await;
-                        }
-                        Ok(Err(e)) => {
-                            self_handle
-                                .send(ClickHouseClientConnectionFailed {
-                                    error: e.to_string(),
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            self_handle
-                                .send(ClickHouseClientConnectionFailed {
-                                    error: format!("Connection task panicked: {}", e),
-                                })
-                                .await;
+        let io = IoContext::capture();
+        let connect_io = io.clone();
+        actor.after_start(move |actor| {
+            let handle = actor.handle().clone();
+            let stop = actor.model.stop.clone();
+            let config = config.clone();
+            let io = connect_io.clone();
+            handle.tracker().spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    result = AssertUnwindSafe(io.run(Self::connect(&config))).catch_unwind() => {
+                        match result {
+                            Ok(outcome) => outcome.map_err(|err| err.to_string()),
+                            Err(_) => Err(format!("{} connection task panicked", Self::NAME)),
                         }
                     }
+                };
+                // The actor may be stopping while a full inbox delays delivery.
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {}
+                    () = handle.send(Connected(result)) => {}
                 }
-            })
+            });
+            Reply::ready()
         });
 
-        // Cleanup on shutdown
-        agent.before_stop(|agent| {
-            let client = agent.model.client.clone();
+        let publish = storage.clone();
+        let broker = runtime.broker();
+        actor.mutate_on::<Connected<Self::Client>>(move |actor, envelope| {
+            let result = &envelope.message().0;
+            let health = &mut actor.model.health;
+            match result {
+                Ok(_) => {
+                    health.status = HealthStatus::Healthy;
+                    health.message = "connected".into();
+                }
+                Err(error) => {
+                    tracing::error!(pool = Self::NAME, %error, "pool connection failed");
+                    health.status = HealthStatus::Unhealthy;
+                    health.message.clone_from(error);
+                }
+            }
+            let health = health.clone();
+            let client = result.as_ref().ok().cloned();
+            let storage = publish.clone();
+            let broker = broker.clone();
+            let waiters = std::mem::take(&mut actor.model.waiters);
             Reply::pending(async move {
-                if client.is_some() {
-                    tracing::info!("ClickHouse pool agent stopping, closing connection...");
-                    drop(client);
-                    tracing::info!("ClickHouse client closed");
+                if let Some(client) = client {
+                    *storage.write().await = Some(client);
+                    broker.broadcast(PoolReady { name: Self::NAME }).await;
+                }
+                for reply in waiters {
+                    reply.send(health.clone()).await;
                 }
             })
         });
 
-        let handle = agent.start().await;
-        Ok(handle)
+        actor.mutate_on::<WaitForPoolReady>(|actor, envelope| {
+            let Some(reply) = super::external_reply(envelope.reply_envelope()) else {
+                return Reply::ready();
+            };
+            if actor.model.health.status == HealthStatus::Connecting {
+                actor.model.waiters.push(reply);
+                return Reply::ready();
+            }
+            let health = actor.model.health.clone();
+            Reply::pending(async move { reply.send(health).await })
+        });
+
+        actor.act_on::<GetPoolHealth>(|actor, envelope| {
+            let Some(reply) = super::external_reply(envelope.reply_envelope()) else {
+                return Reply::ready();
+            };
+            let health = actor.model.health.clone();
+            Reply::pending(async move { reply.send(health).await })
+        });
+
+        actor.before_stop(|actor| {
+            actor.model.stop.cancel();
+            Reply::ready()
+        });
+        // Stop drains messages already in the inbox. A successful connection
+        // queued just behind the stop must also be withdrawn and closed.
+        actor.after_stop(move |actor| {
+            // Forced shutdown can bypass before_stop while the dial is pending.
+            actor.model.stop.cancel();
+            let waiters = actor.model.waiters.clone();
+            let storage = storage.clone();
+            let io = io.clone();
+            Reply::pending(async move {
+                for reply in waiters {
+                    reply
+                        .send(ComponentHealth {
+                            name: Self::NAME.to_owned(),
+                            status: HealthStatus::Unhealthy,
+                            message: "pool stopped during startup".into(),
+                        })
+                        .await;
+                }
+                let client = storage.write().await.take();
+                if let Some(client) = client {
+                    io.run(Self::close(client)).await;
+                }
+            })
+        });
+        actor.start().await
     }
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
+#[cfg(feature = "database")]
+pub(crate) struct DatabasePoolAgent;
+
+#[cfg(feature = "database")]
+#[async_trait::async_trait]
+impl PoolDriver for DatabasePoolAgent {
+    const NAME: &'static str = "database";
+    type Config = crate::config::DatabaseConfig;
+    type Client = sqlx::PgPool;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::database::create_pool(config).await
+    }
+
+    async fn close(client: Self::Client) {
+        client.close().await;
+    }
+}
+
+#[cfg(feature = "mssql")]
+pub(crate) struct MssqlPoolAgent;
+
+#[cfg(feature = "mssql")]
+#[async_trait::async_trait]
+impl PoolDriver for MssqlPoolAgent {
+    const NAME: &'static str = "mssql";
+    type Config = crate::config::DatabaseConfig;
+    type Client = crate::mssql::MssqlPool;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::mssql::create_pool(config).await
+    }
+}
+
+#[cfg(feature = "cache")]
+pub(crate) struct RedisPoolAgent;
+
+#[cfg(feature = "cache")]
+#[async_trait::async_trait]
+impl PoolDriver for RedisPoolAgent {
+    const NAME: &'static str = "cache";
+    type Config = crate::config::RedisConfig;
+    type Client = deadpool_redis::Pool;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::cache::create_pool(config).await
+    }
+
+    async fn close(client: Self::Client) {
+        client.close();
+    }
+}
+
+#[cfg(feature = "events")]
+pub(crate) struct NatsPoolAgent;
+
+#[cfg(feature = "events")]
+#[async_trait::async_trait]
+impl PoolDriver for NatsPoolAgent {
+    const NAME: &'static str = "events";
+    type Config = crate::config::NatsConfig;
+    type Client = async_nats::Client;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::events::create_client(config).await
+    }
+
+    async fn close(client: Self::Client) {
+        if let Err(error) = client.drain().await {
+            tracing::warn!(%error, "failed to drain NATS");
+        }
+    }
+}
+
+#[cfg(feature = "turso")]
+pub(crate) struct TursoDbAgent;
+
+#[cfg(feature = "turso")]
+#[async_trait::async_trait]
+impl PoolDriver for TursoDbAgent {
+    const NAME: &'static str = "turso";
+    type Config = crate::config::TursoConfig;
+    type Client = Arc<libsql::Database>;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::turso::create_database(config).await.map(Arc::new)
+    }
+}
+
+#[cfg(feature = "surrealdb")]
+pub(crate) struct SurrealDbAgent;
+
+#[cfg(feature = "surrealdb")]
+#[async_trait::async_trait]
+impl PoolDriver for SurrealDbAgent {
+    const NAME: &'static str = "surrealdb";
+    type Config = crate::config::SurrealDbConfig;
+    type Client = Arc<crate::surrealdb_backend::SurrealClient>;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::surrealdb_backend::create_client(config)
+            .await
+            .map(Arc::new)
+    }
+}
+
+#[cfg(feature = "clickhouse")]
+pub(crate) struct ClickHousePoolAgent;
+
+#[cfg(feature = "clickhouse")]
+#[async_trait::async_trait]
+impl PoolDriver for ClickHousePoolAgent {
+    const NAME: &'static str = "clickhouse";
+    type Config = crate::config::ClickHouseConfig;
+    type Client = clickhouse::Client;
+
+    async fn connect(config: &Self::Config) -> Result<Self::Client> {
+        crate::clickhouse_backend::create_client(config).await
+    }
+}
 
 #[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct GatedPool;
+    #[async_trait::async_trait]
+    impl PoolDriver for GatedPool {
+        const NAME: &'static str = "test";
+        type Config = Arc<Notify>;
+        type Client = u32;
+        async fn connect(gate: &Self::Config) -> Result<u32> {
+            gate.notified().await;
+            Ok(42)
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_publishes_before_acknowledgement_and_withdraws_on_stop() {
+        let mut runtime = ActonApp::launch_async().await;
+        let release = Arc::new(Notify::new());
+        let storage = Storage::default();
+        let pool = GatedPool::spawn(&mut runtime, release.clone(), Some(storage.clone())).await;
+
+        let mut ready = Box::pin(pool.ask(WaitForPoolReady));
+        assert!(futures::poll!(&mut ready).is_pending());
+        assert_eq!(
+            pool.ask(GetPoolHealth).await.unwrap().status,
+            HealthStatus::Connecting
+        );
+        assert!(storage.read().await.is_none());
+        release.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), ready)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            HealthStatus::Healthy
+        );
+        assert_eq!(*storage.read().await, Some(42));
+        assert_eq!(
+            pool.ask(WaitForPoolReady).await.unwrap().status,
+            HealthStatus::Healthy
+        );
+        runtime.shutdown_all().await.unwrap();
+        assert!(storage.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stopped_dial_releases_parked_requests() {
+        let mut runtime = ActonApp::launch_async().await;
+        let pool = GatedPool::spawn(&mut runtime, Arc::new(Notify::new()), None).await;
+        let mut ready = Box::pin(pool.ask(WaitForPoolReady));
+        assert!(futures::poll!(&mut ready).is_pending());
+        assert_eq!(
+            pool.ask(GetPoolHealth).await.unwrap().status,
+            HealthStatus::Connecting
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            pool.stop().await.unwrap();
+            assert_eq!(ready.await.unwrap().status, HealthStatus::Unhealthy);
+        })
+        .await
+        .expect("parked request or connection task outlived the actor");
+        runtime.shutdown_all().await.unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "turso"))]
 mod tests {
-    #[allow(unused_imports)]
     use super::*;
 
     #[cfg(feature = "turso")]
@@ -1611,15 +405,13 @@ mod tests {
             };
 
             // Create shared storage
-            let shared_db: SharedTursoDb = Arc::new(RwLock::new(None));
+            let shared_db: Storage<Arc<libsql::Database>> = Arc::new(RwLock::new(None));
 
             // Initialize agent runtime
             let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
 
             // Spawn the agent
-            let handle = TursoDbAgent::spawn(&mut runtime, config, Some(shared_db.clone()))
-                .await
-                .expect("Failed to spawn TursoDbAgent");
+            let handle = TursoDbAgent::spawn(&mut runtime, config, Some(shared_db.clone())).await;
 
             // WaitForPoolReady is the barrier. A plain GetPoolHealth ask here
             // would race the connection: the agent dials on a spawned task, so
@@ -1675,12 +467,10 @@ mod tests {
                 lazy_init: false,
             };
 
-            let shared_db: SharedTursoDb = Arc::new(RwLock::new(None));
+            let shared_db: Storage<Arc<libsql::Database>> = Arc::new(RwLock::new(None));
             let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
 
-            let handle = TursoDbAgent::spawn(&mut runtime, config, Some(shared_db.clone()))
-                .await
-                .expect("Failed to spawn TursoDbAgent");
+            let handle = TursoDbAgent::spawn(&mut runtime, config, Some(shared_db.clone())).await;
 
             let health = handle.ask(WaitForPoolReady).await.expect("readiness ask");
             assert_eq!(health.status, HealthStatus::Healthy, "{}", health.message);
@@ -1738,9 +528,7 @@ mod tests {
             let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
 
             // Spawn without shared storage (None)
-            let handle = TursoDbAgent::spawn(&mut runtime, config, None)
-                .await
-                .expect("Failed to spawn TursoDbAgent");
+            let handle = TursoDbAgent::spawn(&mut runtime, config, None).await;
 
             // Still healthy without shared storage; the agent owns the state
             // either way, and the shared handle is only a read-side convenience.
@@ -1774,12 +562,10 @@ mod tests {
                 lazy_init: false,
             };
 
-            let shared_db: SharedTursoDb = Arc::new(RwLock::new(None));
+            let shared_db: Storage<Arc<libsql::Database>> = Arc::new(RwLock::new(None));
             let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
 
-            let handle = TursoDbAgent::spawn(&mut runtime, config, Some(shared_db.clone()))
-                .await
-                .expect("Failed to spawn TursoDbAgent");
+            let handle = TursoDbAgent::spawn(&mut runtime, config, Some(shared_db.clone())).await;
 
             // Waiting on the failure verdict rather than on the clock, and
             // asserting the agent reports *why* it is down.
@@ -1836,18 +622,16 @@ mod tests {
                 lazy_init: false,
             };
 
-            let shared_db1: SharedTursoDb = Arc::new(RwLock::new(None));
-            let shared_db2: SharedTursoDb = Arc::new(RwLock::new(None));
+            let shared_db1: Storage<Arc<libsql::Database>> = Arc::new(RwLock::new(None));
+            let shared_db2: Storage<Arc<libsql::Database>> = Arc::new(RwLock::new(None));
             let mut runtime = acton_reactive::prelude::ActonApp::launch_async().await;
 
             // Spawn two agents
-            let handle1 = TursoDbAgent::spawn(&mut runtime, config1, Some(shared_db1.clone()))
-                .await
-                .expect("Failed to spawn first agent");
+            let handle1 =
+                TursoDbAgent::spawn(&mut runtime, config1, Some(shared_db1.clone())).await;
 
-            let handle2 = TursoDbAgent::spawn(&mut runtime, config2, Some(shared_db2.clone()))
-                .await
-                .expect("Failed to spawn second agent");
+            let handle2 =
+                TursoDbAgent::spawn(&mut runtime, config2, Some(shared_db2.clone())).await;
 
             for (n, h) in [(1, &handle1), (2, &handle2)] {
                 let health = h.ask(WaitForPoolReady).await.expect("readiness ask");

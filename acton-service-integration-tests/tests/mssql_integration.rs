@@ -1,5 +1,9 @@
 #![cfg(feature = "mssql")]
 
+#[path = "common/audit_retention.rs"]
+mod audit_retention;
+#[path = "common/key_rotation.rs"]
+mod key_rotation_contract;
 #[path = "common/revocation.rs"]
 mod revocation_contract;
 
@@ -13,16 +17,18 @@ use acton_service::{
         AuditChain, AuditEvent, AuditEventKind, AuditSeverity,
     },
     auth::{
-        ApiKey, ApiKeyGenerator, ApiKeyPepper, ApiKeyStorage, KeyRotationStorage,
-        MssqlApiKeyStorage, MssqlKeyRotationStorage, MssqlRefreshStorage, RefreshTokenMetadata,
-        RefreshTokenStorage,
+        ApiKey, ApiKeyGenerator, ApiKeyPepper, ApiKeyStorage, MssqlApiKeyStorage,
+        MssqlKeyRotationStorage, MssqlRefreshStorage, RefreshTokenMetadata, RefreshTokenStorage,
     },
     config::DatabaseConfig,
     middleware::TokenRevocation,
     mssql,
 };
 use chrono::{Duration, Utc};
-use testcontainers_modules::{mssql_server::MssqlServer, testcontainers::runners::AsyncRunner};
+use testcontainers_modules::{
+    mssql_server::MssqlServer,
+    testcontainers::{core::logs::LogFrame, runners::AsyncRunner, ContainerRequest, ImageExt},
+};
 
 #[tokio::test]
 async fn mssql_backends_initialize_and_accounts_round_trip() {
@@ -32,9 +38,37 @@ async fn mssql_backends_initialize_and_accounts_round_trip() {
         .expect("SQL Server integration completes within five minutes");
 }
 
+fn sql_server_request(docker_host: Option<&str>) -> ContainerRequest<MssqlServer> {
+    let server = MssqlServer::default().with_accept_eula();
+    // Rootless Podman needs group 0 to write CU14's root:root 0770 data
+    // directory. Let Docker use the image's own user and group settings.
+    if docker_host.is_some_and(|host| host.ends_with("/podman.sock")) {
+        server.with_user("mssql:0")
+    } else {
+        server.into()
+    }
+}
+
+#[test]
+fn sql_server_only_overrides_the_group_for_podman() {
+    for host in [
+        None,
+        Some("unix:///var/run/docker.sock"),
+        Some("tcp://docker:2376"),
+    ] {
+        assert_eq!(sql_server_request(host).user(), None);
+    }
+    let podman = sql_server_request(Some("unix:///run/user/1000/podman/podman.sock"));
+    assert_eq!(podman.user(), Some("mssql:0"));
+}
+
 async fn mssql_fixture() {
-    let container = MssqlServer::default()
-        .with_accept_eula()
+    let container = sql_server_request(std::env::var("DOCKER_HOST").ok().as_deref())
+        .with_log_consumer(|frame: &LogFrame| {
+            if let LogFrame::StdErr(bytes) = frame {
+                eprint!("{}", String::from_utf8_lossy(bytes));
+            }
+        })
         .start()
         .await
         .expect("start SQL Server container");
@@ -103,10 +137,7 @@ async fn mssql_fixture() {
     let refresh = MssqlRefreshStorage::new(pool.clone())
         .await
         .expect("refresh schema");
-    MssqlKeyRotationStorage::new(pool.clone())
-        .initialize()
-        .await
-        .expect("key rotation schema");
+    key_rotation_contract::contract(MssqlKeyRotationStorage::new(pool.clone())).await;
     let audit = MssqlAuditStorage::new(pool.clone());
     audit.initialize().await.expect("audit schema");
     audit_round_trip_and_corruption(&pool, &audit).await;
@@ -275,12 +306,13 @@ async fn audit_round_trip_and_corruption(pool: &mssql::MssqlPool, storage: &Mssq
     )
     .await
     .is_err());
+    audit_retention::assert_exact_batch(storage, &events).await;
     assert_eq!(
         storage
             .purge_before(events[2].timestamp)
             .await
             .expect("retention purge"),
-        2
+        1
     );
     assert!(
         storage.verify_chain(3).await.is_err(),

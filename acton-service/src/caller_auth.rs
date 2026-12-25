@@ -229,7 +229,7 @@ pub enum CallerSanError {
     #[error("subjectAltName is empty")]
     Empty,
 
-    /// The value exceeded [`MAX_SAN_LEN`].
+    /// The value exceeded the 1,024-byte limit.
     #[error("subjectAltName is {len} bytes, over the {max}-byte limit")]
     TooLong {
         /// Length of the offending value.

@@ -148,7 +148,7 @@ impl FromStr for KeyStatus {
 /// Contains the key material, lifecycle status, and timestamps tracking
 /// each state transition. The `key_hash` field provides BLAKE3 integrity
 /// verification of the key material.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SigningKeyMetadata {
     /// Unique key identifier (new keys use a UUIDv7-backed `signkey_` TypeID; legacy IDs remain valid)
     pub kid: String,
@@ -182,6 +182,17 @@ pub struct SigningKeyMetadata {
 
     /// BLAKE3 hash of the key material for integrity verification
     pub key_hash: String,
+}
+
+impl fmt::Debug for SigningKeyMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningKeyMetadata")
+            .field("kid", &self.kid)
+            .field("format", &self.format)
+            .field("status", &self.status)
+            .field("service_name", &self.service_name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for SigningKeyMetadata {
@@ -323,6 +334,14 @@ mod tests {
             service_name: "test-service".to_string(),
             key_hash: "abc123hash".to_string(),
         }
+    }
+
+    #[test]
+    fn signing_key_diagnostics_omit_secret_material() {
+        let key = sample_key();
+        let debug = format!("{key:?}");
+        assert!(debug.contains(&key.kid));
+        assert!(!debug.contains(&key.key_material));
     }
 
     #[test]

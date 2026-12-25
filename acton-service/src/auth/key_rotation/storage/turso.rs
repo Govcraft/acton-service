@@ -29,6 +29,52 @@ impl TursoKeyRotationStorage {
             .connect()
             .map_err(|e| Error::Internal(format!("Failed to connect for key rotation: {}", e)))
     }
+
+    async fn insert(conn: &libsql::Connection, key: &SigningKeyMetadata) -> Result<(), Error> {
+        conn.execute(
+            r#"
+            INSERT INTO signing_keys (
+                kid, format, key_material, status, created_at,
+                activated_at, draining_since, retired_at, drain_expires_at,
+                service_name, key_hash
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+            libsql::params![
+                key.kid.clone(),
+                key.format.to_string(),
+                key.key_material.clone(),
+                key.status.to_string(),
+                timestamp(key.created_at),
+                key.activated_at.map(timestamp),
+                key.draining_since.map(timestamp),
+                key.retired_at.map(timestamp),
+                key.drain_expires_at.map(timestamp),
+                key.service_name.clone(),
+                key.key_hash.clone(),
+            ],
+        )
+        .await
+        .map_err(|e| Error::Internal(format!("Failed to store signing key: {}", e)))?;
+
+        Ok(())
+    }
+
+    async fn retire(&self, service: Option<&str>, now: DateTime<Utc>) -> Result<u64, Error> {
+        self.connect()?
+            .execute(
+                "UPDATE signing_keys SET status = 'retired', retired_at = ?1 \
+             WHERE status = 'draining' AND drain_expires_at <= ?1 \
+             AND (?2 IS NULL OR service_name = ?2)",
+                libsql::params![timestamp(now), service.map(str::to_owned)],
+            )
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to retire expired draining keys: {e}")))
+    }
+}
+
+// Fixed-width UTC fractions preserve chronological ordering in a TEXT column.
+fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false)
 }
 
 #[async_trait]
@@ -80,37 +126,82 @@ impl KeyRotationStorage for TursoKeyRotationStorage {
             ))
         })?;
 
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_signing_keys_active \
+             ON signing_keys (service_name) WHERE status = 'active'",
+            (),
+        )
+        .await
+        .map_err(|e| {
+            Error::Internal(format!("Failed to enforce one active key per service: {e}"))
+        })?;
         Ok(())
     }
 
     async fn store_key(&self, key: &SigningKeyMetadata) -> Result<(), Error> {
+        Self::insert(&self.connect()?, key).await
+    }
+
+    async fn replace_active_key(
+        &self,
+        previous: Option<&str>,
+        next: &SigningKeyMetadata,
+        drain_expires_at: DateTime<Utc>,
+    ) -> Result<(), Error> {
         let conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to begin key rotation: {e}")))?;
+        let replaced = async {
+            if let Some(kid) = previous {
+                let changed = tx
+                    .execute(
+                        "UPDATE signing_keys \
+                         SET status = 'draining', draining_since = ?1, drain_expires_at = ?2 \
+                         WHERE kid = ?3 AND service_name = ?4 AND status = 'active'",
+                        libsql::params![
+                            timestamp(next.created_at),
+                            timestamp(drain_expires_at),
+                            kid.to_owned(),
+                            next.service_name.clone(),
+                        ],
+                    )
+                    .await
+                    .map_err(|e| Error::Internal(format!("Failed to drain key: {e}")))?;
+                if changed != 1 {
+                    return Err(Error::Conflict(
+                        "the active signing key changed during rotation".into(),
+                    ));
+                }
+            }
+            Self::insert(&tx, next).await
+        }
+        .await;
+        if let Err(error) = replaced {
+            tx.rollback()
+                .await
+                .map_err(|e| Error::Internal(format!("Failed to roll back key rotation: {e}")))?;
+            return Err(error);
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to commit key rotation: {e}")))
+    }
 
-        conn.execute(
-            r#"
-            INSERT INTO signing_keys (
-                kid, format, key_material, status, created_at,
-                activated_at, draining_since, retired_at, drain_expires_at,
-                service_name, key_hash
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            "#,
-            libsql::params![
-                key.kid.clone(),
-                key.format.to_string(),
-                key.key_material.clone(),
-                key.status.to_string(),
-                key.created_at.to_rfc3339(),
-                key.activated_at.map(|t| t.to_rfc3339()),
-                key.draining_since.map(|t| t.to_rfc3339()),
-                key.retired_at.map(|t| t.to_rfc3339()),
-                key.drain_expires_at.map(|t| t.to_rfc3339()),
-                key.service_name.clone(),
-                key.key_hash.clone(),
-            ],
-        )
-        .await
-        .map_err(|e| Error::Internal(format!("Failed to store signing key: {}", e)))?;
-
+    async fn set_missing_drain_deadline(
+        &self,
+        kid: &str,
+        deadline: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        self.connect()?
+            .execute(
+                "UPDATE signing_keys SET drain_expires_at = ?1 \
+             WHERE kid = ?2 AND status = 'draining' AND drain_expires_at IS NULL",
+                libsql::params![timestamp(deadline), kid.to_owned()],
+            )
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to repair drain deadline: {e}")))?;
         Ok(())
     }
 
@@ -176,7 +267,11 @@ impl KeyRotationStorage for TursoKeyRotationStorage {
             .map_err(|e| Error::Internal(format!("Failed to get verification keys: {}", e)))?;
 
         let mut keys = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to read verification key: {e}")))?
+        {
             keys.push(row_to_metadata(&row)?);
         }
         Ok(keys)
@@ -186,11 +281,11 @@ impl KeyRotationStorage for TursoKeyRotationStorage {
         &self,
         kid: &str,
         new_status: KeyStatus,
-        timestamp: DateTime<Utc>,
+        at: DateTime<Utc>,
     ) -> Result<(), Error> {
         let conn = self.connect()?;
 
-        let ts = timestamp.to_rfc3339();
+        let ts = timestamp(at);
         let kid_owned = kid.to_string();
 
         let affected = match new_status {
@@ -231,21 +326,15 @@ impl KeyRotationStorage for TursoKeyRotationStorage {
     }
 
     async fn retire_expired_draining_keys(&self, now: DateTime<Utc>) -> Result<u64, Error> {
-        let conn = self.connect()?;
-        let now_str = now.to_rfc3339();
+        self.retire(None, now).await
+    }
 
-        let affected = conn
-            .execute(
-                "UPDATE signing_keys SET status = 'retired', retired_at = ?1 \
-                 WHERE status = 'draining' AND drain_expires_at <= ?1",
-                libsql::params![now_str],
-            )
-            .await
-            .map_err(|e| {
-                Error::Internal(format!("Failed to retire expired draining keys: {}", e))
-            })?;
-
-        Ok(affected)
+    async fn retire_expired_for(
+        &self,
+        service_name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, Error> {
+        self.retire(Some(service_name), now).await
     }
 }
 
@@ -310,8 +399,11 @@ fn row_to_metadata(row: &libsql::Row) -> Result<SigningKeyMetadata, Error> {
 
 /// Parse an optional RFC 3339 timestamp from a libsql row column
 fn parse_optional_timestamp(row: &libsql::Row, index: i32) -> Result<Option<DateTime<Utc>>, Error> {
-    match row.get::<String>(index) {
-        Ok(s) if !s.is_empty() => {
+    match row
+        .get::<Option<String>>(index)
+        .map_err(|e| Error::Internal(format!("Failed to read timestamp at {index}: {e}")))?
+    {
+        Some(s) if !s.is_empty() => {
             let dt = DateTime::parse_from_rfc3339(&s)
                 .map(|dt| dt.with_timezone(&Utc))
                 .map_err(|e| {

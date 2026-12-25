@@ -54,7 +54,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use acton_reactive::prelude::{
-    ActorConfig, ActorHandle, ActorRuntime, Idle, ManagedActor, RestartPolicy, SupervisedChild,
+    ActorConfig, ActorHandle, ActorHandleInterface, ActorRuntime, Idle, ManagedActor, Reply,
+    Request, RestartPolicy, SupervisedChild, SupervisorHandle,
 };
 
 /// Future type returned by [`ActorExtensionSpawner::spawn`].
@@ -80,11 +81,12 @@ type SpawnFuture<'a> =
 /// registered here rather than being awaited once at startup — a subscription
 /// taken outside `configure` is lost the first time the actor restarts.
 ///
-/// Note that `after_start`'s future is drained alongside the message loop, not
-/// ahead of it, so "the actor has started" does not imply "the actor has
-/// subscribed". Code that broadcasts immediately after
-/// [`ServiceBuilder::build()`](crate::service_builder::ServiceBuilder::build)
-/// can race a subscription that has not yet reached the broker.
+/// The builder waits for the first incarnation to handle a readiness request
+/// after `after_start` returns. Await subscriptions inside that hook so they
+/// reach the broker before the service can publish its first event. Work
+/// spawned from a hook needs its own explicit readiness signal.
+///
+/// During a restart, resolve the current handle again before sending.
 ///
 /// ## Restart Policy
 ///
@@ -110,11 +112,21 @@ pub trait ActorExtension: Default + Debug + Send + 'static {
     }
 }
 
+/// The actor cannot answer this until its startup hook has returned.
+#[derive(Clone, Debug)]
+struct ExtensionReady;
+
+impl Request for ExtensionReady {
+    type Response = ();
+}
+
 /// Type-erased spawner for heterogeneous actor extension registrations.
 ///
 /// This trait allows `ServiceBuilder` to store registrations for different
 /// concrete `ActorExtension` types in a single `Vec`.
 pub(crate) trait ActorExtensionSpawner: Send {
+    fn identity(&self) -> (TypeId, &'static str);
+
     /// Spawn this actor extension under the given supervisor.
     ///
     /// Returns the `TypeId` of the concrete extension type and the
@@ -123,7 +135,7 @@ pub(crate) trait ActorExtensionSpawner: Send {
     /// string cannot collide.
     fn spawn<'a>(
         &'a self,
-        supervisor: &'a ActorHandle,
+        supervisor: &'a SupervisorHandle,
         runtime: &'a ActorRuntime,
         index: usize,
     ) -> SpawnFuture<'a>;
@@ -133,19 +145,18 @@ pub(crate) trait ActorExtensionSpawner: Send {
 pub(crate) struct ActorExtensionEntry<A: ActorExtension>(pub(crate) PhantomData<A>);
 
 impl<A: ActorExtension> ActorExtensionSpawner for ActorExtensionEntry<A> {
+    fn identity(&self) -> (TypeId, &'static str) {
+        (TypeId::of::<A>(), std::any::type_name::<A>())
+    }
+
     fn spawn<'a>(
         &'a self,
-        supervisor: &'a ActorHandle,
+        supervisor: &'a SupervisorHandle,
         runtime: &'a ActorRuntime,
         index: usize,
     ) -> SpawnFuture<'a> {
         Box::pin(async move {
-            // `supervise_with` rather than `supervise`: a child adopted through
-            // the legacy call is registered without a blueprint, so the runtime
-            // reports its termination but can never recreate it. That made
-            // `restart_policy` below decorative. Handing over `A::configure` as
-            // the blueprint is what lets the restart engine rebuild the actor,
-            // which is the whole point of declaring a policy.
+            // Reapply the whole blueprint on each supervised restart.
             let config = ActorConfig::for_supervised_child(
                 extension_child_name::<A>(index),
                 supervisor.clone(),
@@ -154,7 +165,13 @@ impl<A: ActorExtension> ActorExtensionSpawner for ActorExtensionEntry<A> {
             .with_restart_policy(A::restart_policy());
 
             let child = supervisor
-                .supervise_with::<A>(runtime, config, A::configure)
+                .supervise_with::<A, _>(runtime, config, |actor| {
+                    A::configure(actor);
+                    actor.mutate_on::<ExtensionReady>(|_, envelope| {
+                        let reply = envelope.reply_envelope();
+                        Reply::pending(async move { reply.send(()).await })
+                    });
+                })
                 .await?;
 
             tracing::info!(
@@ -204,13 +221,40 @@ pub struct ActorExtensions {
 }
 
 impl ActorExtensions {
+    pub(crate) async fn register(
+        &mut self,
+        id: TypeId,
+        child: SupervisedChild,
+    ) -> anyhow::Result<()> {
+        // Keep the child in the shutdown set even if its startup hook fails
+        // or the readiness request times out.
+        let handle = child.current();
+        Arc::make_mut(self.inner.get_or_insert_with(Default::default)).insert(id, child);
+        let handle =
+            handle.ok_or_else(|| anyhow::anyhow!("extension stopped during initialization"))?;
+        handle.ask(ExtensionReady).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn retire(&self, supervisor: &SupervisorHandle) -> crate::error::Result<()> {
+        if let Some(children) = &self.inner {
+            // A stable ERN also retires a child between incarnations.
+            let stops = children
+                .values()
+                .map(|child| supervisor.unsupervise(child.ern()));
+            for result in futures::future::join_all(stops).await {
+                result.map_err(|e| {
+                    crate::error::Error::Internal(format!("extension retirement failed: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Get an [`ActorHandle`] for a registered actor extension.
     ///
-    /// Returns `None` if no actor of type `A` was registered, and also while a
-    /// supervised actor is between incarnations — a restart replaces the actor,
-    /// and a handle to the previous one would silently address a corpse. The
-    /// handle is resolved per call for that reason; hold the result only for as
-    /// long as you need it, and re-resolve rather than caching it.
+    /// Each call resolves the current handle. Returns `None` if the extension
+    /// is unregistered, restarting, stopped, or retired during shutdown.
     pub fn get<A: ActorExtension>(&self) -> Option<ActorHandle> {
         self.inner.as_ref()?.get(&TypeId::of::<A>())?.current()
     }
@@ -369,7 +413,8 @@ mod tests {
         let mut runtime = ActonApp::launch_async().await;
 
         // Spawn supervisor
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         // Spawn counter actor under supervision
@@ -397,7 +442,8 @@ mod tests {
     async fn actor_extension_spawner_produces_correct_type_id() {
         let mut runtime = ActonApp::launch_async().await;
 
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<CounterActor>(PhantomData);
@@ -424,11 +470,12 @@ mod tests {
         }
 
         let mut runtime = ActonApp::launch_async().await;
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<TemporaryActor>(PhantomData);
-        let (_tid, child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
+        let (id, mut child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
 
         // Registration under a blueprint is what makes the policy reachable at
         // all; the legacy `supervise` path registered no spawner, so the
@@ -444,6 +491,21 @@ mod tests {
             "a freshly supervised child should resolve to a live incarnation"
         );
 
+        // A temporary child can terminate between supervision and readiness.
+        // Even then the service needs its slot to roll back the failed build.
+        child.current().unwrap().stop().await.unwrap();
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            child.wait_for(|status| status.state().is_terminal()),
+        )
+        .await
+        .expect("a temporary extension must stay down")
+        .unwrap();
+        assert_eq!(stopped.state(), SupervisionState::Down);
+        let mut extensions = ActorExtensions::default();
+        assert!(extensions.register(id, child.clone()).await.is_err());
+        extensions.retire(&supervisor_handle).await.unwrap();
+        assert_eq!(child.status().state(), SupervisionState::Retired);
         runtime.shutdown_all().await.unwrap();
     }
 
@@ -455,7 +517,8 @@ mod tests {
         // wait would time out at a terminal state no matter what policy the
         // extension declared.
         let mut runtime = ActonApp::launch_async().await;
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         // CounterActor takes the default policy, Permanent, which restarts on
@@ -510,7 +573,8 @@ mod tests {
     async fn actor_extensions_container_stores_and_retrieves_handle() {
         let mut runtime = ActonApp::launch_async().await;
 
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<CounterActor>(PhantomData);
@@ -541,7 +605,8 @@ mod tests {
     async fn actor_extensions_clone_shares_handles() {
         let mut runtime = ActonApp::launch_async().await;
 
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<CounterActor>(PhantomData);
@@ -584,7 +649,8 @@ mod tests {
         struct SetValue(String);
 
         let mut runtime = ActonApp::launch_async().await;
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         // Spawn both actors under the same supervisor
@@ -772,7 +838,8 @@ mod tests {
         }
 
         let mut runtime = ActonApp::launch_async().await;
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<SyncActor>(PhantomData);
@@ -793,8 +860,6 @@ mod tests {
 
     #[tokio::test]
     async fn actor_extension_broker_subscription() {
-        use tokio::sync::Notify;
-
         /// Broadcast message type
         #[derive(Clone, Debug)]
         struct GlobalNotification {
@@ -811,13 +876,6 @@ mod tests {
         impl Request for GetNotified {
             type Response = NotifiedCount;
         }
-
-        /// Signals that `after_start` finished handing the subscription to the
-        /// broker. `after_start`'s future is drained alongside the message
-        /// loop rather than before it, so "the actor started" does not imply
-        /// "the actor subscribed" — without this the broadcast below could be
-        /// published into a broker that has not yet heard of this subscriber.
-        static SUBSCRIBED: Notify = Notify::const_new();
 
         #[derive(Debug, Default)]
         struct ListenerActor {
@@ -846,7 +904,6 @@ mod tests {
                     let handle = actor.handle().clone();
                     Reply::pending(async move {
                         handle.subscribe::<GlobalNotification>().await;
-                        SUBSCRIBED.notify_one();
                     })
                 });
             }
@@ -855,19 +912,20 @@ mod tests {
         let mut runtime = ActonApp::launch_async().await;
         let broker = runtime.broker();
 
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<ListenerActor>(PhantomData);
-        let (_tid, child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
-        let handle = child.current().expect("listener should be running");
+        let (id, child) = entry.spawn(&supervisor_handle, &runtime, 0).await.unwrap();
+        let mut extensions = ActorExtensions::default();
+        extensions.register(id, child).await.unwrap();
+        let handle = extensions
+            .get::<ListenerActor>()
+            .expect("listener should be running");
 
-        // Barrier 1: the subscription request has reached the broker's inbox.
-        SUBSCRIBED.notified().await;
-        // Barrier 2: the broker has processed it. Its inbox is FIFO, so a
-        // resolved flush proves everything queued earlier was handled.
-        broker.ask(FlushBroadcasts).await.unwrap();
-
+        // No extra handshake here. The first broadcast must reach the
+        // subscription registered during the startup hook.
         broker
             .broadcast(GlobalNotification {
                 payload: "test-1".into(),
@@ -879,8 +937,8 @@ mod tests {
             })
             .await;
 
-        // Barrier 3: both broadcasts have been delivered to every subscriber's
-        // inbox. Barrier 4 is the ask itself, which cannot resolve until the
+        // Flush proves delivery to subscriber inboxes. The following
+        // ask cannot resolve until the
         // listener has drained those two messages ahead of it.
         broker.ask(FlushBroadcasts).await.unwrap();
 
@@ -890,6 +948,7 @@ mod tests {
             "listener actor should have received 2 broker broadcasts, got {count}"
         );
 
+        extensions.retire(&supervisor_handle).await.unwrap();
         runtime.shutdown_all().await.unwrap();
     }
 
@@ -900,8 +959,7 @@ mod tests {
 
         static STARTED: AtomicBool = AtomicBool::new(false);
         static STOPPED: AtomicBool = AtomicBool::new(false);
-        /// `after_start` runs alongside the message loop, so nothing about the
-        /// spawn call implies it has fired yet. This is the signal that it has.
+        /// Record the hook firing independently of the ready response.
         static START_FIRED: Notify = Notify::const_new();
 
         #[derive(Debug, Default)]
@@ -923,7 +981,8 @@ mod tests {
         }
 
         let mut runtime = ActonApp::launch_async().await;
-        let supervisor = runtime.new_actor::<ExtensionsSupervisorState>();
+        let supervisor =
+            runtime.new_supervisor::<ExtensionsSupervisorState>(SupervisionStrategy::OneForOne);
         let supervisor_handle = supervisor.start().await;
 
         let entry = ActorExtensionEntry::<LifecycleActor>(PhantomData);

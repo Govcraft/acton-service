@@ -17,7 +17,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! acton-service = { version = "0.12", features = ["pagination-axum"] }
+//! acton-service = { version = "0.48", features = ["pagination-axum"] }
 //! ```
 //!
 //! ## Example: Paginated API Endpoint

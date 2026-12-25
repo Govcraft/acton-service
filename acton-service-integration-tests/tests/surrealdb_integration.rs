@@ -1,5 +1,9 @@
 #![cfg(feature = "surrealdb")]
 
+#[path = "common/audit_retention.rs"]
+mod audit_retention;
+#[path = "common/key_rotation.rs"]
+mod key_rotation_contract;
 #[path = "common/revocation.rs"]
 mod revocation_contract;
 
@@ -56,6 +60,10 @@ async fn provisioned_surreal_authentication_and_audit_integrity() {
             .await
             .expect("authenticate provisioned root through production helper"),
     );
+    key_rotation_contract::contract(acton_service::auth::SurrealKeyRotationStorage::new(
+        client.clone(),
+    ))
+    .await;
     let revocation = acton_service::middleware::revocation::SurrealTokenRevocation::new(
         client.clone(),
         acton_service::middleware::revocation::RevocationNamespace::new("fixture-a")
@@ -267,7 +275,8 @@ async fn assert_audit_paging_verification_and_retention(
             .len(),
         2
     );
-    assert_eq!(storage.purge_before(events[2].timestamp).await.unwrap(), 2);
+    audit_retention::assert_exact_batch(&storage, &events).await;
+    assert_eq!(storage.purge_before(events[2].timestamp).await.unwrap(), 1);
     assert_eq!(storage.sequence_bounds().await.unwrap(), Some((3, 5)));
     assert_eq!(
         storage.verify_chain_range(3, 5).await.unwrap(),

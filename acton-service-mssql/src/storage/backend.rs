@@ -6,6 +6,7 @@ use crate::{
     error::Error,
     mssql::{execute, query, MssqlPool},
 };
+use acton_service_audit::AuditEventId;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
@@ -147,6 +148,25 @@ impl AuditStorage for MssqlAuditStorage {
         .iter()
         .map(decode)
         .collect()
+    }
+    async fn purge_batch(&self, ids: &[AuditEventId]) -> Result<u64, Error> {
+        // Bind a single JSON array so the batch can exceed SQL Server's
+        // parameter count limit. Both trigger changes are transactional.
+        let keys = ids.iter().map(AuditEventId::as_uuid).collect::<Vec<_>>();
+        let json = serde_json::to_string(&keys)
+            .map_err(|e| Error::Internal(format!("Failed to encode audit event IDs: {e}")))?;
+        execute(
+            &self.pool,
+            "SET XACT_ABORT ON;
+             BEGIN TRANSACTION;
+             DISABLE TRIGGER audit_no_delete ON audit_events;
+             DELETE FROM audit_events
+                WHERE id IN (SELECT CAST([value] AS UNIQUEIDENTIFIER) FROM OPENJSON(@P1));
+             ENABLE TRIGGER audit_no_delete ON audit_events;
+             COMMIT TRANSACTION",
+            &[&json],
+        )
+        .await
     }
     async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {
         execute(&self.pool,"SET XACT_ABORT ON; BEGIN TRANSACTION; DISABLE TRIGGER audit_no_delete ON audit_events; DELETE FROM audit_events WHERE [timestamp]<@P1; ENABLE TRIGGER audit_no_delete ON audit_events; COMMIT TRANSACTION",&[&cutoff]).await

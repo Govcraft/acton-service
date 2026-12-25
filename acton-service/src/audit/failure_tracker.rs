@@ -4,6 +4,7 @@
 //! configurable thresholds are exceeded. Recovery events are dispatched
 //! when storage comes back online after an alert.
 
+use crate::notifications::Notification;
 use chrono::{DateTime, Utc};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ struct TrackerState {
 /// Tracks audit storage failures and dispatches alert hooks
 pub(crate) struct FailureTracker {
     state: Mutex<TrackerState>,
-    hooks: Vec<Arc<dyn AuditAlertHook>>,
+    hooks: Vec<Notification<AuditAlertEvent>>,
     threshold: Duration,
     cooldown: Duration,
     notify_recovery: bool,
@@ -68,7 +69,15 @@ impl FailureTracker {
                 alert_active: false,
                 events_affected_during_outage: 0,
             }),
-            hooks,
+            hooks: hooks
+                .into_iter()
+                .map(|hook| {
+                    Notification::queued(move |event| {
+                        let hook = hook.clone();
+                        async move { hook.on_alert(event).await }
+                    })
+                })
+                .collect(),
             threshold: Duration::from_secs(threshold_secs),
             cooldown: Duration::from_secs(cooldown_secs),
             notify_recovery,
@@ -179,15 +188,14 @@ impl FailureTracker {
         }
     }
 
-    /// Dispatch an event to all hooks via `tokio::spawn`
     fn dispatch(&self, event: AuditAlertEvent) {
         for hook in &self.hooks {
-            let hook = Arc::clone(hook);
-            let event = event.clone();
-            tokio::spawn(async move {
-                hook.on_alert(event).await;
-            });
+            hook.dispatch(event.clone());
         }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        Notification::shutdown_all(&self.hooks).await;
     }
 }
 
@@ -261,8 +269,7 @@ mod tests {
 
         tracker.record_failure("connection refused");
 
-        // Give tokio::spawn a moment to execute
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
 
         assert_eq!(hook.unreachable_count.load(Ordering::SeqCst), 1);
     }
@@ -282,7 +289,7 @@ mod tests {
         tracker.record_failure("connection refused");
         tracker.record_failure("connection refused");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
 
         assert_eq!(hook.unreachable_count.load(Ordering::SeqCst), 0);
     }
@@ -302,7 +309,7 @@ mod tests {
         tracker.record_failure("error 2");
         tracker.record_failure("error 3");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
 
         // Only the first should trigger due to cooldown
         assert_eq!(hook.unreachable_count.load(Ordering::SeqCst), 1);
@@ -320,11 +327,9 @@ mod tests {
         );
 
         tracker.record_failure("connection refused");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(hook.unreachable_count.load(Ordering::SeqCst), 1);
-
         tracker.record_success();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
+        assert_eq!(hook.unreachable_count.load(Ordering::SeqCst), 1);
         assert_eq!(hook.recovered_count.load(Ordering::SeqCst), 1);
     }
 
@@ -342,7 +347,7 @@ mod tests {
         tracker.record_failure("transient error");
         tracker.record_success();
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
 
         assert_eq!(hook.unreachable_count.load(Ordering::SeqCst), 0);
         assert_eq!(hook.recovered_count.load(Ordering::SeqCst), 0);
@@ -362,10 +367,8 @@ mod tests {
         for _ in 0..5 {
             tracker.record_failure("error");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
         tracker.record_success();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
 
         assert_eq!(hook.last_events_affected.load(Ordering::SeqCst), 5);
     }
@@ -383,7 +386,7 @@ mod tests {
         );
 
         tracker.record_failure("error");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tracker.shutdown().await;
 
         assert_eq!(hook1.unreachable_count.load(Ordering::SeqCst), 1);
         assert_eq!(hook2.unreachable_count.load(Ordering::SeqCst), 1);

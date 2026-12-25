@@ -7,8 +7,8 @@
 //!
 //! An acton-reactive actor (`AuditAgent`) processes all audit events sequentially,
 //! guaranteeing correct hash chain ordering. Middleware and auth integrations send
-//! events via fire-and-forget message passing, so audit logging never blocks
-//! request handling.
+//! events through a bounded mailbox. The logger reports admission failures
+//! and offers an explicit flush to acknowledge completed writes.
 //!
 //! # Feature Interactions
 //!

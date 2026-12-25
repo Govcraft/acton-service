@@ -3,18 +3,16 @@
 //! Chooses which [`AuditStorage`] implementation to attach to the audit agent based
 //! on the enabled database features and the pool handles the builder created.
 //!
-//! Selection returns a *lazily-resolved* backend rather than a connected one. Pool
-//! agents connect asynchronously, so an eager check would find every pool empty at
-//! builder time and permanently disable audit persistence — the bug behind issue #34.
+//! Pool agents may finish after the builder returns. Bind storage to the shared
+//! client slot so a pending connection does not disable persistence (issue #34).
 
 use std::sync::Arc;
 
 use super::storage::AuditStorage;
 
-/// Shared connection handles produced by the builder's pool agents.
+/// Shared slots for configured or caller-supplied connections.
 ///
-/// Fields are feature-gated to mirror the builder's own gating; a `None` field means
-/// that backend's pool agent was not spawned for this service.
+/// A missing slot means the service has no client for that backend.
 #[derive(Default)]
 pub(crate) struct AuditStorageHandles {
     #[cfg(feature = "database")]
@@ -29,74 +27,56 @@ pub(crate) struct AuditStorageHandles {
     pub clickhouse_client: Option<crate::agents::SharedClickHouseClient>,
 }
 
-/// Select the audit storage backend for the configured database.
-///
-/// Backends are tried in the same priority order the key-rotation wiring uses:
-/// PostgreSQL, Turso, SurrealDB, then ClickHouse. Returns `None` only when no
-/// database feature is enabled or no pool agent was spawned, in which case the
-/// audit agent runs with an in-memory chain plus syslog/tracing export.
-#[allow(unused_variables, unused_mut)]
-pub(crate) fn select_audit_storage(handles: &AuditStorageHandles) -> Option<Arc<dyn AuditStorage>> {
-    #[allow(unused_mut)]
-    let mut storage: Option<Arc<dyn AuditStorage>> = None;
-
+/// Pair the selected backend with the name of its own pool actor. ClickHouse
+/// is a fallback when there is no primary database.
+pub(crate) fn select_audit_storage(
+    _handles: &AuditStorageHandles,
+) -> Option<(&'static str, Arc<dyn AuditStorage>)> {
     #[cfg(feature = "database")]
-    if storage.is_none() {
-        if let Some(ref shared) = handles.db_pool {
-            storage = Some(Arc::new(super::storage::lazy::LazyAuditStorage::<
-                super::storage::pg::PgAuditStorage,
-            >::new(shared.clone())));
-            tracing::debug!("Audit persistence will use PostgreSQL storage");
-        }
+    if let Some(shared) = &_handles.db_pool {
+        use crate::agents::pool::{DatabasePoolAgent, PoolDriver};
+        let store =
+            super::storage::lazy::LazyAuditStorage::<super::storage::pg::PgAuditStorage>::new(
+                shared.clone(),
+            );
+        return Some((DatabasePoolAgent::NAME, Arc::new(store)));
     }
-
     #[cfg(feature = "mssql")]
-    if storage.is_none() {
-        if let Some(ref shared) = handles.mssql_pool {
-            storage = Some(Arc::new(super::storage::lazy::LazyAuditStorage::<
-                super::storage::mssql::MssqlAuditStorage,
-            >::new(shared.clone())));
-        }
+    if let Some(shared) = &_handles.mssql_pool {
+        use crate::agents::pool::{MssqlPoolAgent, PoolDriver};
+        let store = super::storage::lazy::LazyAuditStorage::<
+            super::storage::mssql::MssqlAuditStorage,
+        >::new(shared.clone());
+        return Some((MssqlPoolAgent::NAME, Arc::new(store)));
     }
-
     #[cfg(feature = "turso")]
-    if storage.is_none() {
-        if let Some(ref shared) = handles.turso_db {
-            storage = Some(Arc::new(super::storage::lazy::LazyAuditStorage::<
-                super::storage::turso::TursoAuditStorage,
-            >::new(shared.clone())));
-            tracing::debug!("Audit persistence will use Turso storage");
-        }
+    if let Some(shared) = &_handles.turso_db {
+        use crate::agents::pool::{PoolDriver, TursoDbAgent};
+        let store = super::storage::lazy::LazyAuditStorage::<
+            super::storage::turso::TursoAuditStorage,
+        >::new(shared.clone());
+        return Some((TursoDbAgent::NAME, Arc::new(store)));
     }
-
     #[cfg(feature = "surrealdb")]
-    if storage.is_none() {
-        if let Some(ref shared) = handles.surrealdb_client {
-            storage = Some(Arc::new(super::storage::lazy::LazyAuditStorage::<
-                super::storage::surrealdb_impl::SurrealAuditStorage,
-            >::new(shared.clone())));
-            tracing::debug!("Audit persistence will use SurrealDB storage");
-        }
+    if let Some(shared) = &_handles.surrealdb_client {
+        use crate::agents::pool::{PoolDriver, SurrealDbAgent};
+        let store = super::storage::lazy::LazyAuditStorage::<
+            super::storage::surrealdb_impl::SurrealAuditStorage,
+        >::new(shared.clone());
+        return Some((SurrealDbAgent::NAME, Arc::new(store)));
     }
-
     #[cfg(feature = "clickhouse")]
-    if storage.is_none() {
-        if let Some(ref shared) = handles.clickhouse_client {
-            storage = Some(Arc::new(super::storage::lazy::LazyAuditStorage::<
-                super::storage::clickhouse_impl::ClickHouseAuditStorage,
-            >::new(shared.clone())));
-            tracing::debug!("Audit persistence will use ClickHouse storage");
-        }
+    if let Some(shared) = &_handles.clickhouse_client {
+        use crate::agents::pool::{ClickHousePoolAgent, PoolDriver};
+        let store = super::storage::lazy::LazyAuditStorage::<
+            super::storage::clickhouse_impl::ClickHouseAuditStorage,
+        >::new(shared.clone());
+        return Some((ClickHousePoolAgent::NAME, Arc::new(store)));
     }
-
-    if storage.is_none() {
-        tracing::warn!(
-            "Audit logging is enabled but no database pool is configured; events will be \
-             exported to tracing/syslog only and will not be persisted"
-        );
-    }
-
-    storage
+    tracing::warn!(
+        "No audit database configured. Events will only go to the configured exporters."
+    );
+    None
 }
 
 #[cfg(test)]
@@ -152,7 +132,8 @@ mod tests {
             clickhouse_client: None,
         };
 
-        let storage = select_audit_storage(&handles).expect("storage should be selected");
+        let (name, storage) = select_audit_storage(&handles).expect("storage should be selected");
+        assert_eq!(name, "database");
         let err = storage.ensure_ready().await.unwrap_err();
         assert!(
             err.to_string().contains("PostgreSQL"),

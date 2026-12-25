@@ -1,20 +1,21 @@
 //! Regression test for the rustls crypto provider bootstrap.
-//!
-//! Without [`acton_service::crypto::ensure_default_crypto_provider`],
-//! `ServerConfig::builder()` panics whenever more than one provider is
-//! compiled into the binary (which happens routinely via transitive deps
-//! like `quinn-proto` and `jsonwebtoken`).
 
 #![cfg(feature = "tls")]
 
+use std::sync::Arc;
+
 use acton_service::crypto::ensure_default_crypto_provider;
-use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::{crypto::CryptoProvider, ServerConfig};
 
 #[test]
-fn server_config_builder_does_not_panic_after_provider_install() {
+fn repeated_bootstrap_preserves_a_usable_provider() {
     ensure_default_crypto_provider();
-    // Idempotent — second call must not panic either.
+    let first = CryptoProvider::get_default().expect("provider installed");
     ensure_default_crypto_provider();
-
-    let _builder = ServerConfig::builder().with_no_client_auth();
+    let second = CryptoProvider::get_default().expect("provider still installed");
+    assert!(Arc::ptr_eq(first, second));
+    ServerConfig::builder_with_provider(Arc::clone(second))
+        .with_safe_default_protocol_versions()
+        .expect("server TLS versions")
+        .with_no_client_auth();
 }

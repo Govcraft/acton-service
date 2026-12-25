@@ -37,11 +37,8 @@ enum PasetoKey {
 
 /// PASETO authentication middleware state
 ///
-/// When a [`KeyManager`] is configured via [`with_key_manager`](Self::with_key_manager),
-/// validation will first try the static key, and on failure will try each
-/// verification key from the key rotation system. This ensures both pre-rotation
-/// tokens (signed with the static key) and post-rotation tokens (signed with
-/// rotated keys) validate correctly.
+/// With rotation enabled, a key ID in the PASETO footer selects one
+/// active or draining key. Only tokens without a key ID use the static key.
 #[derive(Clone)]
 pub struct PasetoAuth {
     inner: Arc<PasetoKey>,
@@ -154,11 +151,8 @@ impl PasetoAuth {
 
     /// Set the key manager for key rotation support
     ///
-    /// When a key manager is configured, token validation will first try the
-    /// static key. If that fails, it will try each verification key (Active +
-    /// Draining) from the key rotation system. This ensures backward compatibility:
-    /// tokens issued before rotation was enabled validate with the static key,
-    /// while rotated tokens validate with the appropriate rotated key.
+    /// Named tokens require an unexpired key from the service's rotation
+    /// set. The static key remains available for legacy, unnamed tokens.
     #[cfg(feature = "auth")]
     pub fn with_key_manager(mut self, key_manager: Arc<KeyManager>) -> Self {
         self.key_manager = Some(key_manager);
@@ -258,7 +252,7 @@ impl PasetoAuth {
         };
 
         // Validate token and extract claims
-        let claims = match auth.validate_token(&token) {
+        let claims = match auth.validate_token_async(&token).await {
             Ok(c) => c,
             Err(e) => {
                 #[cfg(feature = "audit")]
@@ -447,39 +441,58 @@ impl TokenValidator for PasetoAuth {
     }
 
     fn validate_token(&self, token: &str) -> Result<Claims, Error> {
-        // First, try with the static key (backward compatible)
-        let static_result = self.validate_with_static_key(token);
-
-        // If static key succeeds, return immediately
-        if static_result.is_ok() {
-            return static_result;
-        }
-
-        // If key_manager is configured, try each verification key from the
-        // rotation system (Active + Draining keys). PASETO v4.local tokens do
-        // not carry a `kid` in their header, so we must try each key.
         #[cfg(feature = "auth")]
-        if let Some(ref km) = self.key_manager {
-            let verification_keys = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(km.get_all_verification_keys())
-            })?;
-
-            for cached_key in &verification_keys {
-                if let Ok(claims) = self.validate_with_key_bytes(token, &cached_key.key_material) {
-                    return Ok(claims);
-                }
+        if let Some(manager) = &self.key_manager {
+            if let Some(kid) = rotation_key_id(token)? {
+                let key = manager
+                    .cached_verification_key(&kid)?
+                    .ok_or_else(|| Error::Unauthorized("unknown or retired signing key".into()))?;
+                return self.verify(token, Some(&key.key_material));
             }
         }
+        self.verify(token, None)
+    }
 
-        // Return the original static key error
-        static_result
+    #[cfg(feature = "auth")]
+    async fn validate_token_async(&self, token: &str) -> Result<Claims, Error> {
+        if let Some(manager) = &self.key_manager {
+            if let Some(kid) = rotation_key_id(token)? {
+                let key = manager
+                    .get_verification_key(&kid)
+                    .await?
+                    .ok_or_else(|| Error::Unauthorized("unknown or retired signing key".into()))?;
+                return self.verify(token, Some(&key.key_material));
+            }
+        }
+        self.verify(token, None)
     }
 }
 
+/// The footer is an untrusted lookup hint. The PASETO parser authenticates
+/// the complete original footer together with the token before use.
+#[cfg(feature = "auth")]
+fn rotation_key_id(token: &str) -> Result<Option<String>, Error> {
+    let footer = Footer::try_from_token(token)
+        .map_err(|_| Error::Unauthorized("invalid PASETO footer".into()))?;
+    let Some(footer) = footer else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&footer) else {
+        return Ok(None); // Legacy application-defined footer.
+    };
+    value
+        .get("kid")
+        .map(|id| {
+            id.as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Unauthorized("invalid PASETO key ID".into()))
+        })
+        .transpose()
+}
+
 impl PasetoAuth {
-    /// Validate a token using the static key
-    fn validate_with_static_key(&self, token: &str) -> Result<Claims, Error> {
-        // Extract footer once (owned String) so it outlives the parser borrow
+    fn verify(&self, token: &str, rotated: Option<&[u8]>) -> Result<Claims, Error> {
         let footer_owned = Footer::try_from_token(token).ok().flatten();
 
         let json_value = match self.inner.as_ref() {
@@ -488,7 +501,13 @@ impl PasetoAuth {
                 issuer,
                 audience,
             } => {
-                let key = PasetoSymmetricKey::<V4, Local>::from(Key::from(key_bytes));
+                let bytes: &[u8; 32] = match rotated {
+                    None => key_bytes,
+                    Some(bytes) => bytes.try_into().map_err(|_| {
+                        Error::Internal("rotated PASETO material must be 32 bytes".into())
+                    })?,
+                };
+                let key = PasetoSymmetricKey::<V4, Local>::from(Key::from(bytes));
                 let mut parser = PasetoParser::<V4, Local>::default();
 
                 if let Some(iss) = issuer {
@@ -510,71 +529,12 @@ impl PasetoAuth {
                 issuer,
                 audience,
             } => {
+                if rotated.is_some() {
+                    return Err(Error::Internal(
+                        "PASETO key rotation requires v4.local".into(),
+                    ));
+                }
                 let raw_key = Key::from(key_bytes);
-                let key = PasetoAsymmetricPublicKey::<V4, Public>::from(&raw_key);
-                let mut parser = PasetoParser::<V4, Public>::default();
-
-                if let Some(iss) = issuer {
-                    parser.check_claim(IssuerClaim::from(iss.as_str()));
-                }
-                if let Some(aud) = audience {
-                    parser.check_claim(AudienceClaim::from(aud.as_str()));
-                }
-                if let Some(ref f) = footer_owned {
-                    parser.set_footer(Footer::from(f.as_str()));
-                }
-
-                parser
-                    .parse(token, &key)
-                    .map_err(|e| Error::Paseto(format!("Invalid PASETO token: {}", e)))?
-            }
-        };
-
-        Self::json_to_claims(json_value)
-    }
-
-    /// Validate a token using raw key bytes from the key rotation system
-    #[cfg(feature = "auth")]
-    fn validate_with_key_bytes(&self, token: &str, key_bytes: &[u8]) -> Result<Claims, Error> {
-        let footer_owned = Footer::try_from_token(token).ok().flatten();
-
-        let json_value = match self.inner.as_ref() {
-            PasetoKey::V4Local {
-                issuer, audience, ..
-            } => {
-                let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| {
-                    Error::Internal(format!(
-                        "rotated key material must be 32 bytes, got {}",
-                        key_bytes.len()
-                    ))
-                })?;
-                let key = PasetoSymmetricKey::<V4, Local>::from(Key::from(&key_arr));
-                let mut parser = PasetoParser::<V4, Local>::default();
-
-                if let Some(iss) = issuer {
-                    parser.check_claim(IssuerClaim::from(iss.as_str()));
-                }
-                if let Some(aud) = audience {
-                    parser.check_claim(AudienceClaim::from(aud.as_str()));
-                }
-                if let Some(ref f) = footer_owned {
-                    parser.set_footer(Footer::from(f.as_str()));
-                }
-
-                parser
-                    .parse(token, &key)
-                    .map_err(|e| Error::Paseto(format!("Invalid PASETO token: {}", e)))?
-            }
-            PasetoKey::V4Public {
-                issuer, audience, ..
-            } => {
-                let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| {
-                    Error::Internal(format!(
-                        "rotated key material must be 32 bytes, got {}",
-                        key_bytes.len()
-                    ))
-                })?;
-                let raw_key = Key::from(&key_arr);
                 let key = PasetoAsymmetricPublicKey::<V4, Public>::from(&raw_key);
                 let mut parser = PasetoParser::<V4, Public>::default();
 

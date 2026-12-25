@@ -4,6 +4,7 @@
 //! audit event storage. No immutability rules are needed -- ClickHouse does not
 //! support standard UPDATE/DELETE operations on MergeTree tables.
 
+use acton_service_audit::AuditEventId;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use clickhouse::Row;
@@ -316,7 +317,7 @@ impl AuditStorage for ClickHouseAuditStorage {
     ) -> Result<Vec<AuditEvent>, Error> {
         let rows = self
             .client
-            .query("SELECT ?fields FROM audit_events WHERE timestamp < ? ORDER BY sequence ASC LIMIT ?")
+            .query("SELECT ?fields FROM audit_events WHERE timestamp < fromUnixTimestamp64Milli(?) ORDER BY sequence ASC LIMIT ?")
             .bind(cutoff.timestamp_millis())
             .bind(limit as u64)
             .fetch_all::<AuditQueryRow>()
@@ -331,10 +332,29 @@ impl AuditStorage for ClickHouseAuditStorage {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
+    async fn purge_batch(&self, ids: &[AuditEventId]) -> Result<u64, Error> {
+        // Keep the rendered query below the server's query-size limit. Wait
+        // for each mutation before the next batch is selected.
+        for chunk in ids.chunks(1_000) {
+            let keys = chunk
+                .iter()
+                .map(|id| id.as_uuid().to_string())
+                .collect::<Vec<_>>();
+            self.client
+                .query("ALTER TABLE audit_events DELETE WHERE id IN ? SETTINGS mutations_sync = 1")
+                .bind(keys)
+                .execute()
+                .await
+                .map_err(|e| Error::ClickHouse(format!("Failed to purge audit batch: {e}")))?;
+        }
+        // The server does not supply an affected-row count for mutations.
+        Ok(0)
+    }
+
     async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {
         // ClickHouse lightweight DELETE (synchronous in recent versions)
         self.client
-            .query("DELETE FROM audit_events WHERE timestamp < ?")
+            .query("DELETE FROM audit_events WHERE timestamp < fromUnixTimestamp64Milli(?)")
             .bind(cutoff.timestamp_millis())
             .execute()
             .await

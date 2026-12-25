@@ -2,6 +2,7 @@
 //!
 //! Enforces immutability using triggers that RAISE(ABORT) on UPDATE/DELETE.
 
+use acton_service_audit::AuditEventId;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
@@ -97,6 +98,38 @@ impl TursoAuditStorage {
         .map_err(|e| Error::Internal(format!("Failed to create delete trigger: {}", e)))?;
 
         Ok(())
+    }
+
+    // Keep both trigger changes and the deletion on one connection in a
+    // transaction. A failed delete must leave the protection in place.
+    async fn purge(&self, delete: &str, parameter: String) -> Result<u64, Error> {
+        let failed = |e| Error::Internal(format!("Failed to purge audit events: {e}"));
+        let conn = self.db.connect().map_err(failed)?;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await
+            .map_err(failed)?;
+        tx.execute("DROP TRIGGER IF EXISTS audit_no_delete", ())
+            .await
+            .map_err(failed)?;
+        let rows = tx
+            .execute(delete, libsql::params![parameter])
+            .await
+            .map_err(failed)?;
+        tx.execute(
+            r#"
+            CREATE TRIGGER audit_no_delete
+            BEFORE DELETE ON audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'audit events are immutable');
+            END
+            "#,
+            (),
+        )
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(rows)
     }
 }
 
@@ -256,58 +289,37 @@ impl AuditStorage for TursoAuditStorage {
             })?;
 
         let mut events = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| Error::Internal(format!("Failed to read audit retention batch: {e}")))?
+        {
             events.push(row_to_event(&row)?);
         }
         Ok(events)
     }
 
+    async fn purge_batch(&self, ids: &[AuditEventId]) -> Result<u64, Error> {
+        // One JSON parameter also works with a low SQLite variable limit.
+        let keys = ids
+            .iter()
+            .map(|id| id.as_uuid().to_string())
+            .collect::<Vec<_>>();
+        let json = serde_json::to_string(&keys)
+            .map_err(|e| Error::Internal(format!("Failed to encode audit event IDs: {e}")))?;
+        self.purge(
+            "DELETE FROM audit_events WHERE id IN (SELECT value FROM json_each(?1))",
+            json,
+        )
+        .await
+    }
+
     async fn purge_before(&self, cutoff: DateTime<Utc>) -> Result<u64, Error> {
-        let conn = self
-            .db
-            .connect()
-            .map_err(|e| Error::Internal(format!("Failed to connect for audit purge: {}", e)))?;
-
-        // Drop the no-delete trigger
-        conn.execute("DROP TRIGGER IF EXISTS audit_no_delete", ())
-            .await
-            .map_err(|e| {
-                Error::Internal(format!("Failed to drop audit_no_delete trigger: {}", e))
-            })?;
-
-        // Perform the delete
-        let result = conn
-            .execute(
-                "DELETE FROM audit_events WHERE timestamp < ?1",
-                libsql::params![cutoff.to_rfc3339()],
-            )
-            .await;
-
-        // Reinstate the trigger regardless of delete outcome
-        let reinstate_result = conn
-            .execute(
-                r#"
-                CREATE TRIGGER IF NOT EXISTS audit_no_delete
-                BEFORE DELETE ON audit_events
-                BEGIN
-                    SELECT RAISE(ABORT, 'audit events are immutable');
-                END
-                "#,
-                (),
-            )
-            .await;
-
-        if let Err(e) = reinstate_result {
-            tracing::error!(
-                "CRITICAL: Failed to reinstate audit_no_delete trigger: {}",
-                e
-            );
-        }
-
-        let rows =
-            result.map_err(|e| Error::Internal(format!("Failed to purge audit events: {}", e)))?;
-
-        Ok(rows)
+        self.purge(
+            "DELETE FROM audit_events WHERE timestamp < ?1",
+            cutoff.to_rfc3339(),
+        )
+        .await
     }
 
     async fn verify_chain(&self, from_sequence: u64) -> Result<Option<u64>, Error> {
@@ -548,6 +560,32 @@ mod tests {
         assert!(storage.verify_chain(6).await.is_err());
         assert!(storage.verify_chain(20).await.is_err());
         assert!(storage.verify_chain(u64::MAX).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_batch_deletion_restores_immutability_and_keeps_rows() {
+        let events = sealed_events();
+        let (storage, _directory) = storage_with_events(&events).await;
+        let conn = storage.db.connect().unwrap();
+        conn.execute(
+            "CREATE TRIGGER fail_purge BEFORE DELETE ON audit_events
+             BEGIN SELECT RAISE(ABORT, 'simulated purge error'); END",
+            (),
+        )
+        .await
+        .unwrap();
+        let batch = std::slice::from_ref(&events[0].id);
+        let failure = storage.purge_batch(batch).await.unwrap_err();
+        assert!(failure.to_string().contains("simulated purge error"));
+        conn.execute("DROP TRIGGER fail_purge", ()).await.unwrap();
+        let blocked = conn
+            .execute("DELETE FROM audit_events", ())
+            .await
+            .unwrap_err();
+        assert!(blocked.to_string().contains("immutable"));
+        assert_eq!(storage.sequence_bounds().await.unwrap(), Some((1, 5)));
+        assert_eq!(storage.purge_batch(batch).await.unwrap(), 1);
+        assert_eq!(storage.sequence_bounds().await.unwrap(), Some((2, 5)));
     }
 
     #[tokio::test]

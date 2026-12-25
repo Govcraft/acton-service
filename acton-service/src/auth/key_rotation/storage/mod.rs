@@ -8,6 +8,7 @@
 //! # Available Backends
 //!
 //! - **PostgreSQL** (`database` feature): Uses `sqlx::PgPool`
+//! - **SQL Server** (`mssql` feature): Uses a transaction on one pooled connection
 //! - **Turso** (`turso` feature): Uses `Arc<libsql::Database>`
 //! - **SurrealDB** (`surrealdb` feature): Uses `Arc<SurrealClient>` with optimistic concurrency
 
@@ -40,6 +41,41 @@ pub trait KeyRotationStorage: Send + Sync {
     ///
     /// Inserts a new key record. Fails if a key with the same `kid` already exists.
     async fn store_key(&self, key: &SigningKeyMetadata) -> Result<(), Error>;
+
+    /// Atomically replace the expected active key for the service in `next`.
+    ///
+    /// When `previous` is present, transition that key to draining at
+    /// `next.created_at` and persist its deadline in the same transaction.
+    /// When absent, bootstrap only if this service has no active key.
+    /// Failure must leave the preceding key active. Custom backends must opt
+    /// into this contract before rotating a live key.
+    async fn replace_active_key(
+        &self,
+        previous: Option<&str>,
+        next: &SigningKeyMetadata,
+        _drain_expires_at: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if previous.is_some() {
+            return Err(Error::Internal(
+                "key storage must implement atomic replace_active_key for rotation".into(),
+            ));
+        }
+        self.store_key(next).await
+    }
+
+    /// Repair a legacy draining row whose transition omitted its deadline.
+    ///
+    /// Only update rows still draining and still missing a deadline. A
+    /// concurrent repair or retirement is already a successful outcome.
+    async fn set_missing_drain_deadline(
+        &self,
+        _kid: &str,
+        _deadline: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        Err(Error::Internal(
+            "key storage must support repairing missing drain deadlines".into(),
+        ))
+    }
 
     /// Get the currently active signing key for a service
     ///
@@ -84,6 +120,16 @@ pub trait KeyRotationStorage: Send + Sync {
     ///
     /// Returns the number of keys retired.
     async fn retire_expired_draining_keys(&self, now: DateTime<Utc>) -> Result<u64, Error>;
+
+    /// Retire this service's expired keys. Multi-service backends should
+    /// scope the update, including the returned row count, to this service.
+    async fn retire_expired_for(
+        &self,
+        _service_name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, Error> {
+        self.retire_expired_draining_keys(now).await
+    }
 
     /// Create the signing_keys table and indexes
     ///

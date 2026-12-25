@@ -95,7 +95,7 @@ impl RateLimit {
     /// Middleware function to enforce rate limits
     ///
     /// Paths on [`RateLimitConfig::exempt_paths`] are never counted. Every
-    /// other request is classified (see [`with_classifier`](Self::with_classifier)),
+    /// other request is classified (see `with_classifier` with the `cache` feature),
     /// and then checked in this order:
     /// 1. Per-route limits (if configured for the request path)
     /// 2. The keyed bucket's per-user or per-client limit

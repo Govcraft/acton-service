@@ -206,6 +206,14 @@ mod tests {
     }
 
     #[test]
+    fn actor_ern_preserves_the_typed_request_id() {
+        let request: RequestId = "req_01h455vb4pex5vsknk084sn02q".parse().unwrap();
+        let ern = crate::prelude::Ern::with_root(request.as_str()).unwrap();
+        let root: &MagicTypeId = ern.root().name();
+        assert_eq!(root, request.inner());
+    }
+
+    #[test]
     fn test_request_id_invalid_prefix() {
         let id_str = "user_01h455vb4pex5vsknk084sn02q";
         let result = RequestId::from_str(id_str);

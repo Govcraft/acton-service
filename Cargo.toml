@@ -15,7 +15,7 @@ default-members = ["acton-service", "acton-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.47.0"
+version = "0.48.0"
 edition = "2021"
 authors = ["roland@govcraft.ai"]
 license = "MIT"
@@ -66,9 +66,6 @@ deadpool-redis = "0.22.0"
 
 # NATS
 async-nats = "0.48.0"
-
-# JWT
-jsonwebtoken = { version = "10.1.0", features = ["rust_crypto"] }
 
 # Serialization
 serde = { version = "1.0.228", features = ["derive"] }

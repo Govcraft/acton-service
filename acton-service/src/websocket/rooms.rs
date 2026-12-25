@@ -5,8 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 
+use super::messages::{JoinRoomError, JoinRoomResult, RoomDelivery};
 use acton_reactive::prelude::*;
 use axum::extract::ws::Message;
 use chrono::{DateTime, Utc};
@@ -156,239 +156,195 @@ pub struct RoomManagerState {
     max_rooms_per_connection: usize,
 }
 
-/// Shared room manager storage for AppState access
-pub type SharedRoomManager = Arc<ActorHandle>;
+/// Acton handles already share the underlying mailbox.
+pub type SharedRoomManager = ActorHandle;
 
-/// Actor-based room manager
-///
-/// Manages WebSocket rooms/channels using the acton-reactive actor system.
-/// This provides thread-safe room operations without explicit locking.
+#[derive(Clone, Debug)]
+struct SweepDisconnected;
+
+impl RoomManagerState {
+    fn join(&mut self, request: &JoinRoomRequest) -> Result<JoinRoomResult, JoinRoomError> {
+        let id = &request.member.connection_id;
+        let room_id = &request.room_id;
+        if request.member.sender.is_closed() {
+            return Err(JoinRoomError::Disconnected);
+        }
+        let joined = self.connection_rooms.get(id);
+        let existing = joined.is_some_and(|ids| ids.contains(room_id));
+        if !existing {
+            if joined.map_or(0, HashSet::len) >= self.max_rooms_per_connection {
+                return Err(JoinRoomError::ConnectionLimit);
+            }
+            if self.rooms.get(room_id).map_or(0, Room::member_count) >= self.max_members_per_room {
+                return Err(JoinRoomError::RoomFull);
+            }
+        }
+
+        let room = self
+            .rooms
+            .entry(room_id.clone())
+            .or_insert_with(|| Room::new(room_id.clone()));
+        room.members.insert(id.clone(), request.member.clone());
+        room.touch();
+        self.connection_rooms
+            .entry(id.clone())
+            .or_default()
+            .insert(room_id.clone());
+        Ok(if existing {
+            JoinRoomResult::AlreadyJoined
+        } else {
+            JoinRoomResult::Joined
+        })
+    }
+
+    fn leave(&mut self, request: &LeaveRoomRequest) -> bool {
+        let id = &request.connection_id;
+        let room_id = &request.room_id;
+        let Some(room) = self.rooms.get_mut(room_id) else {
+            return false;
+        };
+        if room.members.remove(id).is_none() {
+            return false;
+        }
+        if room.is_empty() {
+            self.rooms.remove(room_id);
+        } else {
+            room.touch();
+        }
+        if let Some(rooms) = self.connection_rooms.get_mut(id) {
+            rooms.remove(room_id);
+            if rooms.is_empty() {
+                self.connection_rooms.remove(id);
+            }
+        }
+        true
+    }
+
+    fn disconnect(&mut self, id: &ConnectionId) {
+        if let Some(room_ids) = self.connection_rooms.remove(id) {
+            for room_id in room_ids {
+                if let Some(room) = self.rooms.get_mut(&room_id) {
+                    room.members.remove(id);
+                    if room.is_empty() {
+                        self.rooms.remove(&room_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sweep(&mut self) {
+        let closed: HashSet<_> = self
+            .rooms
+            .values()
+            .flat_map(|room| room.members.values())
+            .filter(|member| member.sender.is_closed())
+            .map(|member| member.connection_id.clone())
+            .collect();
+        for id in closed {
+            self.disconnect(&id);
+        }
+    }
+
+    fn broadcast(&mut self, request: &BroadcastToRoom) -> RoomDelivery {
+        let mut result = RoomDelivery::default();
+        let Some(room) = self.rooms.get_mut(&request.room_id) else {
+            return result;
+        };
+        room.touch();
+        let mut closed = Vec::new();
+        for member in room.members.values() {
+            if request.exclude_sender.as_ref() == Some(&member.connection_id) {
+                continue;
+            }
+            match member.sender.try_send(request.message.clone()) {
+                Ok(()) => result.sent += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => result.full += 1,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    closed.push(member.connection_id.clone())
+                }
+            }
+        }
+        result.closed = closed.len();
+        for id in closed {
+            self.disconnect(&id);
+        }
+        if result.full != 0 {
+            tracing::debug!(room = %request.room_id, skipped = result.full, "WebSocket queues full");
+        }
+        result
+    }
+}
+
+// Preserve fire-and-forget sends. A direct send has no external reply
+// address and must never enqueue an unused reply to its own full mailbox.
+async fn respond(reply: OutboundEnvelope, result: impl ActonMessage + 'static) {
+    if let Some(reply) = crate::agents::external_reply(reply) {
+        reply.send(result).await;
+    }
+}
+
+/// Serializes membership changes and room delivery decisions.
 pub struct RoomManager;
 
 impl RoomManager {
-    /// Spawn the room manager actor
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime` - The actor runtime to spawn into
-    /// * `config` - Room configuration
-    ///
-    /// # Returns
-    ///
-    /// The actor handle for sending messages to the room manager
+    /// Start room management. The service builder calls this for enabled
+    /// WebSocket rooms and publishes the handle on AppState.
     pub async fn spawn(
         runtime: &mut ActorRuntime,
         config: RoomConfig,
     ) -> anyhow::Result<ActorHandle> {
+        if !config.enabled {
+            return Err(
+                crate::error::Error::Internal("WebSocket rooms are disabled".into()).into(),
+            );
+        }
         let mut agent = runtime.new_actor::<RoomManagerState>();
-
-        // Initialize configuration
         agent.model.max_members_per_room = config.max_members;
         agent.model.max_rooms_per_connection = config.max_rooms_per_connection;
 
-        // Handle join room requests
-        agent.mutate_on::<JoinRoomRequest>(|agent, envelope| {
-            let request = envelope.message();
-            let room_id = request.room_id.clone();
-            let member = request.member.clone();
-            let connection_id = member.connection_id.clone();
-
-            // Check connection room limit
-            let connection_rooms = agent
-                .model
-                .connection_rooms
-                .entry(connection_id.clone())
-                .or_default();
-
-            if connection_rooms.len() >= agent.model.max_rooms_per_connection {
-                tracing::warn!(
-                    connection_id = %connection_id,
-                    limit = agent.model.max_rooms_per_connection,
-                    "Connection at max room limit"
-                );
-                return Reply::ready();
+        agent.mutate_on::<JoinRoomRequest>(|actor, ctx| {
+            let result = actor.model.join(ctx.message());
+            if let Err(reason) = &result {
+                tracing::debug!(?reason, room = %ctx.message().room_id, "room join rejected");
             }
-
-            // Get or create room
-            let room = agent
-                .model
-                .rooms
-                .entry(room_id.clone())
-                .or_insert_with(|| Room::new(room_id.clone()));
-
-            // Check room member limit
-            if room.members.len() >= agent.model.max_members_per_room {
-                tracing::warn!(
-                    room_id = %room_id,
-                    limit = agent.model.max_members_per_room,
-                    "Room at max capacity"
-                );
-                return Reply::ready();
-            }
-
-            // Add member to room
-            room.members.insert(connection_id.clone(), member);
-            room.touch();
-            connection_rooms.insert(room_id.clone());
-
-            tracing::info!(
-                room_id = %room_id,
-                connection_id = %connection_id,
-                member_count = room.members.len(),
-                "Member joined room"
-            );
-
-            Reply::ready()
+            Reply::pending(respond(ctx.reply_envelope(), result))
         });
-
-        // Handle leave room requests
-        agent.mutate_on::<LeaveRoomRequest>(|agent, envelope| {
-            let request = envelope.message();
-            let room_id = &request.room_id;
-            let connection_id = &request.connection_id;
-
-            // Remove from room
-            if let Some(room) = agent.model.rooms.get_mut(room_id) {
-                room.members.remove(connection_id);
-                room.touch();
-
-                tracing::info!(
-                    room_id = %room_id,
-                    connection_id = %connection_id,
-                    member_count = room.members.len(),
-                    "Member left room"
-                );
-
-                // Clean up empty rooms
-                if room.is_empty() {
-                    agent.model.rooms.remove(room_id);
-                    tracing::debug!(room_id = %room_id, "Empty room removed");
-                }
-            }
-
-            // Update connection tracking
-            if let Some(rooms) = agent.model.connection_rooms.get_mut(connection_id) {
-                rooms.remove(room_id);
-            }
-
-            Reply::ready()
+        agent.mutate_on::<LeaveRoomRequest>(|actor, ctx| {
+            let removed = actor.model.leave(ctx.message());
+            Reply::pending(respond(ctx.reply_envelope(), removed))
         });
-
-        // Handle broadcast to room
-        agent.act_on::<BroadcastToRoom>(|agent, envelope| {
-            let request = envelope.message();
-            let room_id = &request.room_id;
-            let message = request.message.clone();
-            let exclude_sender = request.exclude_sender.as_ref();
-
-            if let Some(room) = agent.model.rooms.get(room_id) {
-                // Collect senders (filtering out excluded connection)
-                let senders: Vec<_> = room
-                    .members
-                    .values()
-                    .filter(|m| {
-                        exclude_sender
-                            .map(|id| &m.connection_id != id)
-                            .unwrap_or(true)
-                    })
-                    .map(|m| m.sender.clone())
-                    .collect();
-
-                let member_count = senders.len();
-                let room_id_log = room_id.clone();
-
-                Reply::pending(async move {
-                    let mut sent = 0;
-                    for sender in senders {
-                        if sender.send(message.clone()).await.is_ok() {
-                            sent += 1;
-                        }
-                    }
-                    tracing::debug!(
-                        room_id = %room_id_log,
-                        sent = sent,
-                        total = member_count,
-                        "Broadcast completed"
-                    );
-                })
-            } else {
-                Reply::ready()
-            }
+        agent.mutate_on::<BroadcastToRoom>(|actor, ctx| {
+            let result = actor.model.broadcast(ctx.message());
+            Reply::pending(respond(ctx.reply_envelope(), result))
         });
-
-        // Handle connection disconnect (leave all rooms)
-        agent.mutate_on::<ConnectionDisconnected>(|agent, envelope| {
-            let connection_id = &envelope.message().connection_id;
-
-            // Get all rooms this connection was in
-            if let Some(room_ids) = agent.model.connection_rooms.remove(connection_id) {
-                for room_id in room_ids {
-                    if let Some(room) = agent.model.rooms.get_mut(&room_id) {
-                        room.members.remove(connection_id);
-
-                        // Clean up empty rooms
-                        if room.is_empty() {
-                            agent.model.rooms.remove(&room_id);
-                            tracing::debug!(room_id = %room_id, "Empty room removed after disconnect");
-                        }
-                    }
-                }
-            }
-
-            tracing::debug!(
-                connection_id = %connection_id,
-                "Connection removed from all rooms"
-            );
-
-            Reply::ready()
+        agent.mutate_on_sync::<ConnectionDisconnected>(|actor, ctx| {
+            actor.model.disconnect(&ctx.message().connection_id);
         });
-
-        // Handle room info requests
-        agent.act_on::<GetRoomInfo>(|agent, envelope| {
-            let room_id = envelope.message().room_id.clone();
-            let reply = envelope.reply_envelope();
-
-            let response = if let Some(room) = agent.model.rooms.get(&room_id) {
-                RoomInfoResponse {
-                    room_id,
-                    member_count: room.member_count(),
-                    exists: true,
-                }
-            } else {
-                RoomInfoResponse {
-                    room_id,
-                    member_count: 0,
-                    exists: false,
-                }
+        agent.act_on::<GetRoomInfo>(|actor, ctx| {
+            let room_id = &ctx.message().room_id;
+            let room = actor.model.rooms.get(room_id);
+            let info = RoomInfoResponse {
+                room_id: room_id.clone(),
+                member_count: room.map_or(0, Room::member_count),
+                exists: room.is_some(),
             };
-
-            Reply::pending(async move {
-                reply.send(response).await;
-            })
+            Reply::pending(respond(ctx.reply_envelope(), info))
         });
 
-        // Log startup
-        agent.after_start(|_agent| {
-            tracing::info!("WebSocket room manager started");
-            Reply::ready()
-        });
-
-        // Log shutdown
-        agent.before_stop(|agent| {
-            let room_count = agent.model.rooms.len();
-            let connection_count = agent.model.connection_rooms.len();
-
-            tracing::info!(
-                rooms = room_count,
-                connections = connection_count,
-                "WebSocket room manager shutting down"
-            );
-
-            Reply::ready()
-        });
-
-        let handle = agent.start().await;
-        Ok(handle)
+        // Normal disconnects remove empty rooms immediately. Reclaim stale
+        // entries even if a socket task was cancelled before it could notify us.
+        agent.mutate_on_sync::<SweepDisconnected>(|actor, _| actor.model.sweep());
+        if let Some(interval) = Interval::from_secs(config.idle_timeout_secs) {
+            let sweep = agent
+                .handle()
+                .send_every(SweepDisconnected, interval, Cadence::FixedDelay);
+            agent.before_stop(move |_| {
+                sweep.cancel();
+                Reply::ready()
+            });
+        }
+        Ok(agent.start().await)
     }
 }
 
@@ -421,5 +377,127 @@ mod tests {
         let (tx, _rx) = mpsc::channel(32);
         let member = RoomMember::authenticated(ConnectionId::new(), tx, "user123".to_string());
         assert_eq!(member.user_id, Some("user123".to_string()));
+    }
+
+    #[tokio::test]
+    async fn full_or_closed_recipients_do_not_block_delivery_or_disconnects() {
+        let mut runtime = ActonApp::launch_async().await;
+        let handle = RoomManager::spawn(&mut runtime, RoomConfig::default())
+            .await
+            .unwrap();
+        let (slow, mut buffered) = mpsc::channel(1);
+        slow.try_send(Message::Text("old".into())).unwrap();
+        let (fast, mut received) = mpsc::channel(1);
+        let (gone, closed) = mpsc::channel(1);
+        let fast_id = ConnectionId::new();
+        let slow_id = ConnectionId::new();
+        for (id, tx) in [
+            (slow_id.clone(), slow),
+            (fast_id.clone(), fast),
+            (ConnectionId::new(), gone),
+        ] {
+            let member = RoomMember::new(id, tx);
+            for room in ["first", "second"] {
+                assert_eq!(
+                    handle
+                        .ask(JoinRoomRequest::new(room, member.clone()))
+                        .await
+                        .unwrap(),
+                    Ok(JoinRoomResult::Joined)
+                );
+            }
+        }
+        drop(closed);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let frame = Message::Text("new".into());
+            let delivery = handle
+                .ask(BroadcastToRoom::new("first", frame.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                delivery,
+                RoomDelivery {
+                    sent: 1,
+                    full: 1,
+                    closed: 1
+                }
+            );
+            assert_eq!(received.recv().await, Some(frame));
+            assert_eq!(
+                handle
+                    .ask(GetRoomInfo::new("second"))
+                    .await
+                    .unwrap()
+                    .member_count,
+                2
+            );
+            handle.send(ConnectionDisconnected::new(slow_id)).await;
+            assert_eq!(
+                handle
+                    .ask(GetRoomInfo::new("first"))
+                    .await
+                    .unwrap()
+                    .member_count,
+                1
+            );
+            handle.send(ConnectionDisconnected::new(fast_id)).await;
+            assert!(!handle.ask(GetRoomInfo::new("second")).await.unwrap().exists);
+        })
+        .await
+        .expect("a full queue must never block the room actor");
+        assert_eq!(buffered.recv().await, Some(Message::Text("old".into())));
+        runtime.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admissions_report_limits_and_cleanup_updates_both_indexes() {
+        let mut runtime = ActonApp::launch_async().await;
+        let config = RoomConfig {
+            max_rooms_per_connection: 1,
+            max_members: 1,
+            ..RoomConfig::default()
+        };
+        let handle = RoomManager::spawn(&mut runtime, config).await.unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let member = RoomMember::new(ConnectionId::new(), tx);
+        let (other, _rx) = mpsc::channel(1);
+        let other = RoomMember::new(ConnectionId::new(), other);
+        let join = |room: &'static str, member: &RoomMember| {
+            handle.ask(JoinRoomRequest::new(room, member.clone()))
+        };
+        assert_eq!(
+            join("a", &member).await.unwrap(),
+            Ok(JoinRoomResult::Joined)
+        );
+        assert_eq!(
+            join("a", &member).await.unwrap(),
+            Ok(JoinRoomResult::AlreadyJoined)
+        );
+        assert_eq!(
+            join("b", &member).await.unwrap(),
+            Err(JoinRoomError::ConnectionLimit)
+        );
+        assert_eq!(
+            join("a", &other).await.unwrap(),
+            Err(JoinRoomError::RoomFull)
+        );
+        assert!(!handle.ask(GetRoomInfo::new("b")).await.unwrap().exists);
+        let leave = LeaveRoomRequest::new("a", member.connection_id.clone());
+        assert!(handle.ask(leave.clone()).await.unwrap());
+        assert!(!handle.ask(leave).await.unwrap());
+        assert_eq!(
+            join("b", &member).await.unwrap(),
+            Ok(JoinRoomResult::Joined)
+        );
+        drop(rx);
+        handle.send(SweepDisconnected).await;
+        assert!(!handle.ask(GetRoomInfo::new("b")).await.unwrap().exists);
+        assert_eq!(
+            join("b", &member).await.unwrap(),
+            Err(JoinRoomError::Disconnected)
+        );
+        assert_eq!(join("b", &other).await.unwrap(), Ok(JoinRoomResult::Joined));
+        runtime.shutdown_all().await.unwrap();
     }
 }

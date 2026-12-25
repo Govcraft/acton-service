@@ -486,8 +486,7 @@ fn seconds_histogram_view(instrument: &Instrument) -> Option<Stream> {
 /// and skipped so the service still starts; the provider is only installed when
 /// at least one reader was created.
 ///
-/// A view is registered so that histograms declared in seconds are bucketed in
-/// seconds; see [`SECONDS_HISTOGRAM_BOUNDARIES`].
+/// A view sets bucket boundaries in seconds for histograms declared in seconds.
 ///
 /// The first successful initialization owns the process's telemetry resource.
 /// Later calls are no-ops, including after shutdown, so all existing instruments

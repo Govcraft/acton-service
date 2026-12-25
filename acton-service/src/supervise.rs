@@ -147,7 +147,6 @@ impl Supervisor {
     }
 
     /// Record a failure found outside the supervised tasks.
-    #[cfg(feature = "prometheus-metrics")]
     pub(crate) fn record(&mut self, error: String) {
         self.errors.push(error);
     }

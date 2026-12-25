@@ -74,6 +74,12 @@ mod audit_integration {
     #[async_trait]
     impl LockoutNotification for AuditLockoutNotification {
         async fn on_event(&self, event: LockoutEvent) {
+            self.emit(event);
+        }
+    }
+
+    impl AuditLockoutNotification {
+        pub(super) fn emit(&self, event: LockoutEvent) {
             match event {
                 LockoutEvent::AccountLocked {
                     ref identity,
@@ -90,7 +96,7 @@ mod audit_integration {
                         "attempt_count": attempt_count,
                         "lockout_duration_secs": lockout_duration_secs,
                     }));
-                    self.audit_logger.log(audit_event).await;
+                    self.audit_logger.log_now(audit_event);
                 }
                 LockoutEvent::AccountUnlocked {
                     ref identity,
@@ -105,7 +111,7 @@ mod audit_integration {
                         "identity": identity,
                         "reason": reason.to_string(),
                     }));
-                    self.audit_logger.log(audit_event).await;
+                    self.audit_logger.log_now(audit_event);
                 }
                 // Other events are not audit-worthy
                 _ => {}

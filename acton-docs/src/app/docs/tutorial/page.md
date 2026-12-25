@@ -30,7 +30,7 @@ A complete backend service with:
 **Time Commitment**: 30-45 minutes
 
 **Prerequisites**:
-- Rust 1.84 or later installed
+- Stable Rust and Cargo (release builds use Rust 1.99.0)
 - PostgreSQL installed (or Docker)
 - Basic understanding of REST APIs and async Rust
 

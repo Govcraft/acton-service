@@ -100,6 +100,8 @@ pub mod error;
 pub mod health;
 pub mod ids;
 pub mod middleware;
+#[cfg(any(feature = "accounts", feature = "login-lockout", feature = "audit"))]
+mod notifications;
 pub mod pool_health;
 pub mod reload;
 pub mod responses;
@@ -400,12 +402,17 @@ pub mod prelude {
         // Connection handling
         ConnectionId,
         // Messages
+        GetRoomInfo,
+        JoinRoomError,
         JoinRoomRequest,
+        JoinRoomResult,
         LeaveRoomRequest,
         Message as WsMessage,
         Room,
         RoomConfig,
+        RoomDelivery,
         RoomId,
+        RoomInfoResponse,
         // Room management
         RoomManager,
         RoomMember,
@@ -533,10 +540,12 @@ pub mod prelude {
     pub use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 
     // Background task management (user-facing)
-    pub use crate::agents::{BackgroundWorker, BackgroundWorkerConfig, TaskStatus};
+    pub use crate::agents::{
+        BackgroundWorker, BackgroundWorkerConfig, TaskStatus, TaskSubmissionError,
+    };
 
     // Health status types (for checking aggregated health)
-    pub use crate::agents::{AggregatedHealthResponse, HealthStatus};
+    pub use crate::agents::{AggregatedHealthResponse, HealthStatus, PoolReady};
 
     // Audit logging
     #[cfg(feature = "audit")]
@@ -662,6 +671,8 @@ pub mod prelude {
 
     // Re-export acton-reactive prelude for actor system
     pub use acton_reactive::prelude::*;
+    // Stable names even when gRPC and WebSocket re-exports are enabled.
+    pub use acton_reactive::prelude::{Broadcaster as ActorBroadcaster, Request as ActorRequest};
 
     // Pagination support (core types from paginator-rs)
     #[cfg(feature = "pagination")]

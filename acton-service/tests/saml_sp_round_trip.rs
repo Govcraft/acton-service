@@ -11,18 +11,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use acton_service::auth::saml::{
     InMemorySamlStore, SamlAuthError, SamlConfig, SamlLoginDelivery, SamlRejection,
-    SamlServiceProvider,
+    SamlRequestBinding, SamlServiceProvider,
 };
-use saml_rs::binding::{base64_decode, base64_encode};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use saml_rs::{
-    AuthnRequest, BrowserInput, CertificatePem, Credentials, EntityId, Idp, IdpConfig,
-    IdpValidationPolicy, MetadataTrustPolicy, NameId, NameIdFormat, PrivateKeyPem, ReplayPolicy,
-    RespondSso, Saml, SamlValidationContext, SpDescriptor, SsoEndpoint, Subject,
-    XmlEncryptionPolicy, XmlPolicy,
+    AssertionEncryptionPolicy, AttributeNameFormat, Attributes, AuthnRequest, CertificatePem,
+    Credentials, EntityId, FormField, IdentityProvider, IdpConfig, IdpValidationPolicy,
+    InMemoryReplayCache, Inbound, MetadataTrustPolicy, NameId, PrivateKeyPem, SpDescriptor,
+    SsoAssertion, SsoEndpoint, X509Credential, XmlPolicy,
 };
 
 const SP_ENTITY_ID: &str = "https://sp.example.test/saml/metadata";
@@ -46,7 +46,7 @@ fn toml_path(path: &Path) -> toml::Value {
 
 /// An identity provider whose metadata has been written to disk for the SP.
 struct TestIdp {
-    idp: Saml<Idp>,
+    idp: IdentityProvider,
     metadata_file: tempfile::NamedTempFile,
 }
 
@@ -61,27 +61,25 @@ impl TestIdp {
     }
 
     fn build(issuance_lifetime: Duration, encrypt_assertions: bool) -> Self {
-        let xml = if encrypt_assertions {
-            XmlPolicy {
-                encryption: XmlEncryptionPolicy::encrypt_assertions(),
-                ..XmlPolicy::default()
-            }
-        } else {
-            XmlPolicy::default()
-        };
-        let config = IdpConfig::builder(EntityId::try_new(IDP_ENTITY_ID).unwrap())
-            .sso_endpoint(SsoEndpoint::redirect(IDP_SSO_URL).unwrap())
-            .credentials(Credentials {
-                signing_key: Some(PrivateKeyPem::new(pem("idp.key.pem"))),
-                signing_certificate: Some(CertificatePem::new(pem("idp.cert.pem"))),
-                ..Credentials::default()
-            })
-            .validation(IdpValidationPolicy::strict())
-            .issuance_lifetime(issuance_lifetime)
-            .xml(xml)
-            .build()
-            .expect("idp config");
-        let idp = Saml::idp(config).expect("idp");
+        let mut xml = XmlPolicy::default();
+        if encrypt_assertions {
+            xml.encryption.assertions = AssertionEncryptionPolicy::EncryptAssertions;
+        }
+        let config = IdpConfig::builder(
+            EntityId::try_new(IDP_ENTITY_ID).unwrap(),
+            SsoEndpoint::redirect(IDP_SSO_URL).unwrap(),
+        )
+        .sso_endpoint(SsoEndpoint::post(IDP_SSO_URL).unwrap())
+        .credentials(Credentials::signing(
+            CertificatePem::new(pem("idp.cert.pem")),
+            PrivateKeyPem::new(pem("idp.key.pem")),
+        ))
+        .validation(IdpValidationPolicy::default().require_signed_authn_requests())
+        .issuance_lifetime(issuance_lifetime)
+        .xml(xml)
+        .build()
+        .expect("idp config");
+        let idp = IdentityProvider::new(config);
         let metadata_file = tempfile::NamedTempFile::new().expect("tempfile");
         std::fs::write(metadata_file.path(), idp.metadata_xml()).expect("write metadata");
         Self { idp, metadata_file }
@@ -95,33 +93,35 @@ impl TestIdp {
         redirect_url: &str,
         name_id: &str,
     ) -> Vec<(String, String)> {
-        let descriptor = SpDescriptor::from_metadata_xml(
-            sp.metadata_xml(),
-            MetadataTrustPolicy::UnsignedForCompatibility,
-        )
-        .expect("sp metadata");
         let query = redirect_url
             .split_once('?')
             .map(|(_, q)| q)
             .expect("query string");
-        let received = self
-            .idp
-            .receive_sso(
-                &descriptor,
-                BrowserInput::<AuthnRequest>::redirect(query),
-                SamlValidationContext::new(
-                    std::time::SystemTime::now(),
-                    ReplayPolicy::DisabledForCompatibility,
-                ),
-            )
+        let assertion = SsoAssertion::new(NameId::email_address(name_id), SystemTime::now());
+        self.respond_to(sp, Inbound::redirect(query), assertion)
+    }
+
+    fn respond_to(
+        &self,
+        sp: &SamlServiceProvider,
+        request: Inbound<AuthnRequest>,
+        assertion: SsoAssertion,
+    ) -> Vec<(String, String)> {
+        let descriptor = SpDescriptor::from_metadata_xml(
+            EntityId::try_new(SP_ENTITY_ID).unwrap(),
+            sp.metadata_xml(),
+            MetadataTrustPolicy::Unverified,
+        )
+        .expect("sp metadata");
+        let app = self.idp.service_provider(&descriptor);
+        let mut replay_cache = InMemoryReplayCache::new();
+        let received = app
+            .receive_login(Duration::from_secs(300))
+            .inbound(request, &mut replay_cache)
             .expect("idp accepts the request");
-        let subject = Subject::new(
-            NameId::new(name_id, Some(NameIdFormat::EmailAddress)),
-            vec![],
-        );
-        let outbound = self
-            .idp
-            .respond_sso(&descriptor, &received, subject, RespondSso::post())
+        let outbound = app
+            .respond_login(&received, assertion)
+            .post()
             .expect("idp responds");
         outbound
             .post_form()
@@ -138,7 +138,7 @@ fn sp_config(idp: &TestIdp, entity_id: &str, clock_skew_secs: u64) -> SamlConfig
 }
 
 /// SP configured to decrypt assertions with its own key. The software-RSA
-/// opt-in only matters on `crypto-ring` builds and is inert elsewhere.
+/// opt-in only applies to the RustCrypto backend.
 fn decrypting_sp_config(idp: &TestIdp) -> SamlConfig {
     sp_config_with(
         idp,
@@ -208,13 +208,13 @@ fn response_xml(fields: &[(String, String)]) -> String {
         .find(|(name, _)| name == "SAMLResponse")
         .map(|(_, value)| value.as_str())
         .expect("SAMLResponse");
-    String::from_utf8(base64_decode(encoded).expect("base64")).expect("utf8")
+    String::from_utf8(STANDARD.decode(encoded).expect("base64")).expect("utf8")
 }
 
 fn with_response_xml(mut fields: Vec<(String, String)>, xml: &str) -> Vec<(String, String)> {
     for (name, value) in &mut fields {
         if name == "SAMLResponse" {
-            *value = base64_encode(xml.as_bytes());
+            *value = STANDARD.encode(xml.as_bytes());
         }
     }
     fields
@@ -228,6 +228,7 @@ async fn signed_response_round_trips_into_claims() {
 
     assert!(sp.metadata_xml().contains(SP_ENTITY_ID));
     assert!(sp.metadata_xml().contains("AuthnRequestsSigned=\"true\""));
+    assert!(sp.metadata_xml().contains("WantAssertionsSigned=\"true\""));
     assert_eq!(sp.idp_entity_id(), IDP_ENTITY_ID);
 
     let url = redirect_url(&sp, Some("/dashboard")).await;
@@ -252,6 +253,121 @@ async fn signed_response_round_trips_into_claims() {
             .custom_claim("authentication_method")
             .and_then(serde_json::Value::as_str),
         Some("saml")
+    );
+}
+
+#[tokio::test]
+async fn unsigned_requests_require_agreement_with_identity_provider_metadata() {
+    let idp = TestIdp::new(Duration::from_secs(300));
+    let mut config = sp_config(&idp, SP_ENTITY_ID, 60);
+    config.sign_authn_requests = false;
+    let sp = SamlServiceProvider::from_config_in_memory(&config).expect("sp");
+    assert!(matches!(
+        sp.begin_login(None).await,
+        Err(SamlAuthError::Protocol(_))
+    ));
+
+    let unsigned = idp.idp.metadata_xml().replace(
+        "WantAuthnRequestsSigned=\"true\"",
+        "WantAuthnRequestsSigned=\"false\"",
+    );
+    std::fs::write(idp.metadata_file.path(), unsigned).expect("write metadata");
+    let sp = SamlServiceProvider::from_config_in_memory(&config).expect("sp");
+    let url = redirect_url(&sp, None).await;
+    assert!(!url.contains("Signature="));
+    config.sign_authn_requests = true;
+    let sp = SamlServiceProvider::from_config_in_memory(&config).expect("sp");
+    assert!(matches!(
+        sp.begin_login(None).await,
+        Err(SamlAuthError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
+async fn signed_post_preserves_attributes_and_limits_claims_to_the_session() {
+    let idp = TestIdp::new(Duration::from_secs(300));
+    let mut config = sp_config(&idp, SP_ENTITY_ID, 60);
+    config.request_binding = SamlRequestBinding::Post;
+    let sp = SamlServiceProvider::from_config_in_memory(&config).expect("sp");
+    let request = sp.begin_login(None).await.expect("login starts");
+    let SamlLoginDelivery::PostForm { action, fields } = request.delivery else {
+        panic!("expected POST binding");
+    };
+    assert_eq!(action, IDP_SSO_URL);
+    let form = fields
+        .into_iter()
+        .map(|(key, value)| FormField::new(key, value))
+        .collect();
+    let now = SystemTime::now();
+    let deadline = now + Duration::from_secs(90);
+    let assertion = SsoAssertion::new(NameId::email_address("alice@example.test"), now)
+        .attributes(Attributes::new([
+            AttributeNameFormat::Basic.text("groups", ["team", "staff"])
+        ]))
+        .session_not_on_or_after(deadline);
+    let fields = idp.respond_to(&sp, Inbound::post(form), assertion);
+    let login = sp.finish_login(fields).await.expect("login completes");
+    assert_eq!(login.attributes["groups"], ["team", "staff"]);
+    assert_eq!(
+        login.claims.exp,
+        chrono::DateTime::<chrono::Utc>::from(deadline).timestamp()
+    );
+}
+
+#[tokio::test]
+async fn relay_state_must_match_even_when_absent_or_empty() {
+    let idp = TestIdp::new(Duration::from_secs(300));
+    let sp =
+        SamlServiceProvider::from_config_in_memory(&sp_config(&idp, SP_ENTITY_ID, 60)).expect("sp");
+    for (sent, returned) in [
+        (None, Some("/extra")),
+        (Some(""), None),
+        (Some("/user"), Some("/changed")),
+    ] {
+        let url = redirect_url(&sp, sent).await;
+        let mut fields = idp.respond(&sp, &url, "alice@example.test");
+        fields.retain(|(name, _)| name != "RelayState");
+        if let Some(value) = returned {
+            fields.push(("RelayState".to_owned(), value.to_owned()));
+        }
+        let error = sp
+            .finish_login(fields)
+            .await
+            .expect_err("RelayState mismatch");
+        assert_eq!(rejection(error), SamlRejection::RequestMismatch);
+    }
+}
+
+#[test]
+fn pinned_metadata_requires_the_publishers_signature() {
+    let idp = TestIdp::new(Duration::from_secs(300));
+    let mut config = sp_config(&idp, SP_ENTITY_ID, 60);
+    config.idp.metadata_signing_certificate_path = Some(fixture("idp.cert.pem"));
+    SamlServiceProvider::from_config_in_memory(&config).expect_err("unsigned metadata");
+    let publisher = X509Credential::new(
+        CertificatePem::new(pem("idp.cert.pem")),
+        PrivateKeyPem::new(pem("idp.key.pem")),
+    );
+    let signed = idp
+        .idp
+        .signed_metadata_xml(&publisher)
+        .expect("sign metadata");
+    std::fs::write(idp.metadata_file.path(), signed).expect("write metadata");
+    SamlServiceProvider::from_config_in_memory(&config).expect("pinned signing certificate");
+    config.idp.metadata_signing_certificate_path = Some(fixture("sp.cert.pem"));
+    SamlServiceProvider::from_config_in_memory(&config).expect_err("wrong signing certificate");
+}
+
+#[cfg(saml_backend_rustcrypto)]
+#[test]
+fn rustcrypto_decryption_still_requires_explicit_opt_in() {
+    let idp = TestIdp::encrypting();
+    let mut config = decrypting_sp_config(&idp);
+    config.allow_software_rsa_decryption = false;
+    let error = SamlServiceProvider::from_config_in_memory(&config).expect_err("missing opt-in");
+    assert!(
+        error.to_string().contains("allow_software_rsa_decryption"),
+        "{error}"
     );
 }
 
@@ -410,7 +526,7 @@ async fn unsolicited_response_is_rejected() {
     let error = sp
         .finish_login(vec![(
             "SAMLResponse".to_owned(),
-            base64_encode(b"<Response ID=\"_x\"/>"),
+            STANDARD.encode(b"<Response ID=\"_x\"/>"),
         )])
         .await
         .expect_err("unsolicited response must fail");

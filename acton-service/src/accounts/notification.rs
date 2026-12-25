@@ -1,15 +1,14 @@
 //! Account lifecycle notification hooks
 //!
 //! Provides a trait for receiving account lifecycle events (creation,
-//! status changes, email verification, etc.). Notifications are dispatched
-//! via `tokio::spawn` so they never block account operations.
+//! status changes, email verification, etc.). Each hook consumes events
+//! from a bounded queue in admission order.
 
 use async_trait::async_trait;
 
 /// Events emitted during the account lifecycle
 ///
-/// Dispatched to [`AccountNotification`] handlers via fire-and-forget
-/// `tokio::spawn`, so handlers should be lightweight and non-blocking.
+/// Dispatched to [`AccountNotification`] handlers through bounded, ordered queues.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AccountEvent {
@@ -94,8 +93,7 @@ pub enum AccountEvent {
 pub trait AccountNotification: Send + Sync + 'static {
     /// Called when an account lifecycle event occurs
     ///
-    /// This method is invoked inside `tokio::spawn`, so it will not
-    /// block the account operation. Implementations should handle their
-    /// own errors internally (log and continue).
+    /// Handle delivery errors internally. A slow callback delays only this
+    /// hook, and its queue skips new events when full.
     async fn on_event(&self, event: AccountEvent);
 }

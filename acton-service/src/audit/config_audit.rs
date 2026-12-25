@@ -76,75 +76,76 @@ pub fn compute_config_fingerprint(redacted_config: &Value) -> String {
 }
 
 /// Collect the list of Cargo features enabled at compile time.
-#[allow(clippy::vec_init_then_push)]
 pub fn enabled_features() -> Vec<&'static str> {
-    let mut features = Vec::new();
-
-    #[cfg(feature = "http")]
-    features.push("http");
-    #[cfg(feature = "grpc")]
-    features.push("grpc");
-    #[cfg(feature = "database")]
-    features.push("database");
-    #[cfg(feature = "turso")]
-    features.push("turso");
-    #[cfg(feature = "surrealdb")]
-    features.push("surrealdb");
-    #[cfg(feature = "cache")]
-    features.push("cache");
-    #[cfg(feature = "events")]
-    features.push("events");
-    #[cfg(feature = "observability")]
-    features.push("observability");
-    #[cfg(feature = "resilience")]
-    features.push("resilience");
-    #[cfg(feature = "otel-metrics")]
-    features.push("otel-metrics");
-    #[cfg(feature = "prometheus-metrics")]
-    features.push("prometheus-metrics");
-    #[cfg(feature = "governor")]
-    features.push("governor");
-    #[cfg(feature = "websocket")]
-    features.push("websocket");
-    #[cfg(feature = "openapi")]
-    features.push("openapi");
-    #[cfg(feature = "cedar-authz")]
-    features.push("cedar-authz");
-    #[cfg(feature = "jwt")]
-    features.push("jwt");
-    #[cfg(feature = "auth")]
-    features.push("auth");
-    #[cfg(feature = "oauth")]
-    features.push("oauth");
-    #[cfg(feature = "session")]
-    features.push("session");
-    #[cfg(feature = "session-memory")]
-    features.push("session-memory");
-    #[cfg(feature = "session-redis")]
-    features.push("session-redis");
-    #[cfg(feature = "htmx")]
-    features.push("htmx");
-    #[cfg(feature = "askama")]
-    features.push("askama");
-    #[cfg(feature = "sse")]
-    features.push("sse");
-    #[cfg(feature = "pagination")]
-    features.push("pagination");
-    #[cfg(feature = "repository")]
-    features.push("repository");
-    #[cfg(feature = "handlers")]
-    features.push("handlers");
-    #[cfg(feature = "tls")]
-    features.push("tls");
-    features.push("audit"); // always true when this code compiles
-    #[cfg(feature = "login-lockout")]
-    features.push("login-lockout");
-    #[cfg(feature = "accounts")]
-    features.push("accounts");
-    #[cfg(feature = "account-handlers")]
-    features.push("account-handlers");
-
-    features
+    vec![
+        #[cfg(feature = "http")]
+        "http",
+        #[cfg(feature = "grpc")]
+        "grpc",
+        #[cfg(feature = "database")]
+        "database",
+        #[cfg(feature = "mssql")]
+        "mssql",
+        #[cfg(feature = "turso")]
+        "turso",
+        #[cfg(feature = "surrealdb")]
+        "surrealdb",
+        #[cfg(feature = "clickhouse")]
+        "clickhouse",
+        #[cfg(feature = "cache")]
+        "cache",
+        #[cfg(feature = "events")]
+        "events",
+        #[cfg(feature = "observability")]
+        "observability",
+        #[cfg(feature = "resilience")]
+        "resilience",
+        #[cfg(feature = "otel-metrics")]
+        "otel-metrics",
+        #[cfg(feature = "prometheus-metrics")]
+        "prometheus-metrics",
+        #[cfg(feature = "governor")]
+        "governor",
+        #[cfg(feature = "websocket")]
+        "websocket",
+        #[cfg(feature = "openapi")]
+        "openapi",
+        #[cfg(feature = "cedar-authz")]
+        "cedar-authz",
+        #[cfg(feature = "jwt")]
+        "jwt",
+        #[cfg(feature = "auth")]
+        "auth",
+        #[cfg(feature = "oauth")]
+        "oauth",
+        #[cfg(feature = "session")]
+        "session",
+        #[cfg(feature = "session-memory")]
+        "session-memory",
+        #[cfg(feature = "session-redis")]
+        "session-redis",
+        #[cfg(feature = "htmx")]
+        "htmx",
+        #[cfg(feature = "askama")]
+        "askama",
+        #[cfg(feature = "sse")]
+        "sse",
+        #[cfg(feature = "pagination")]
+        "pagination",
+        #[cfg(feature = "repository")]
+        "repository",
+        #[cfg(feature = "handlers")]
+        "handlers",
+        #[cfg(feature = "tls")]
+        "tls",
+        "audit",
+        #[cfg(feature = "login-lockout")]
+        "login-lockout",
+        #[cfg(feature = "accounts")]
+        "accounts",
+        #[cfg(feature = "account-handlers")]
+        "account-handlers",
+    ]
 }
 
 /// Build a `ConfigLoaded` audit event with full metadata.

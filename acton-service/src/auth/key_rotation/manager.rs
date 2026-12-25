@@ -1,246 +1,575 @@
-//! Key manager with in-memory cache for key rotation
+//! Shared, read-through signing key snapshots.
 //!
-//! The [`KeyManager`] wraps a [`KeyRotationStorage`] backend and maintains an
-//! in-memory cache of decoded signing keys. It provides the primary interface
-//! for token generators (signing) and validators (verification) to obtain
-//! cryptographic key material without hitting the database on every request.
-//!
-//! # Cache Staleness
-//!
-//! The cache is considered stale when `check_interval_secs` has elapsed since
-//! the last refresh. Stale checks happen lazily on `get_signing_key` calls.
-//! Verification key lookups that miss the cache fall back to storage directly,
-//! which handles multi-instance deployments where one instance rotated but
-//! another has not yet refreshed.
+//! A standalone manager serializes maintenance locally. Once an actor takes
+//! ownership, every clone routes mutations to that actor. Reads use published
+//! snapshots and never hold a cache lock across a database operation.
 
+use acton_reactive::prelude::{ActorHandle, ActorHandleInterface, Request};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use mti::prelude::{MagicTypeIdExt, V7};
-
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::config::KeyRotationConfig;
 use super::key_metadata::{KeyFormat, KeyStatus, SigningKeyMetadata};
 use super::storage::KeyRotationStorage;
+use crate::auth::AuthConfig;
 use crate::error::Error;
 
-// ---------------------------------------------------------------------------
-// CachedKey
-// ---------------------------------------------------------------------------
-
-/// A decoded signing key ready for cryptographic operations
-///
-/// Contains the raw key material (decoded from base64) along with metadata
-/// needed to select the correct key for signing or verification.
-#[derive(Debug, Clone)]
+/// A decoded signing key ready for signing or verification.
+#[derive(Clone)]
 pub struct CachedKey {
-    /// Unique key identifier (matches [`SigningKeyMetadata::kid`])
+    /// Unique key identifier.
     pub kid: String,
-
-    /// Cryptographic format of this key
+    /// Cryptographic format of this key.
     pub format: KeyFormat,
-
-    /// Raw key material decoded from base64
+    /// Raw key material decoded from base64.
     pub key_material: Vec<u8>,
-
-    /// Current lifecycle status
+    /// Current lifecycle status.
     pub status: KeyStatus,
 }
 
-// ---------------------------------------------------------------------------
-// KeyCache (internal)
-// ---------------------------------------------------------------------------
-
-/// Internal cache structure holding decoded keys and staleness tracking
-struct KeyCache {
-    /// The currently active signing key (if any)
-    active_key: Option<CachedKey>,
-
-    /// All keys valid for verification (Active + Draining), indexed by kid
-    verification_keys: HashMap<String, CachedKey>,
-
-    /// When the cache was last refreshed from storage
-    last_refresh: Instant,
-}
-
-impl KeyCache {
-    /// Create an empty cache that is immediately stale
-    fn empty() -> Self {
-        Self {
-            active_key: None,
-            verification_keys: HashMap::new(),
-            // Set to epoch-ish so the first access triggers a refresh
-            last_refresh: Instant::now(),
-        }
+impl std::fmt::Debug for CachedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedKey")
+            .field("kid", &self.kid)
+            .field("format", &self.format)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
     }
 }
 
-// ---------------------------------------------------------------------------
-// KeyManager
-// ---------------------------------------------------------------------------
+struct VerificationKey {
+    key: CachedKey,
+    deadline: Option<DateTime<Utc>>,
+}
 
-/// Manages signing key lifecycle with an in-memory cache
+impl VerificationKey {
+    fn valid_at(&self, now: DateTime<Utc>) -> bool {
+        self.deadline.is_none_or(|deadline| now < deadline)
+    }
+}
+
+#[derive(Default)]
+struct KeyCache {
+    active_key: Option<CachedKey>,
+    verification_keys: HashMap<String, VerificationKey>,
+    last_refresh: Option<Instant>,
+}
+
+/// A checked drain window. The rotation frequency does not determine the
+/// lifetime of tokens signed immediately before a rollover.
+#[derive(Clone, Copy)]
+struct TokenLifetime(i64);
+
+impl TokenLifetime {
+    fn from_auth(auth: &AuthConfig) -> Result<Self, Error> {
+        let access = auth.tokens.access_token_lifetime_secs;
+        let refresh = &auth.refresh_tokens;
+        if access <= 0 || (refresh.enabled && refresh.lifetime_secs <= 0) {
+            return Err(figment::Error::from("enabled token lifetimes must be positive").into());
+        }
+        Ok(Self(if refresh.enabled {
+            access.max(refresh.lifetime_secs)
+        } else {
+            access
+        }))
+    }
+
+    fn deadline(self, since: DateTime<Utc>, grace: u64) -> Result<DateTime<Utc>, Error> {
+        i64::try_from(grace)
+            .ok()
+            .and_then(|secs| secs.checked_add(self.0))
+            .and_then(TimeDelta::try_seconds)
+            .and_then(|window| since.checked_add_signed(window))
+            .ok_or_else(|| figment::Error::from("key drain deadline is out of range").into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Maintenance {
+    Refresh,
+    RefreshIfStale,
+    Retire,
+    Check,
+    Force,
+}
+
+impl Request for Maintenance {
+    type Response = Result<Outcome, Arc<Error>>;
+}
+
+/// Keep signing material out of Acton's diagnostic message formatter.
+#[derive(Clone, Default)]
+pub(super) struct Outcome {
+    pub retired: u64,
+    pub rotated: Option<(Option<String>, SigningKeyMetadata)>,
+}
+
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outcome")
+            .field("retired", &self.retired)
+            .field("new_kid", &self.rotated.as_ref().map(|(_, next)| &next.kid))
+            .finish()
+    }
+}
+
+/// A cloneable signing and verification facade over a shared key snapshot.
 ///
-/// The `KeyManager` is the primary interface for obtaining cryptographic keys
-/// in a key-rotation-enabled deployment. It wraps a [`KeyRotationStorage`]
-/// backend and maintains a cache of decoded keys to avoid database round-trips
-/// on every token operation.
-///
-/// # Cloning
-///
-/// `KeyManager` is cheaply cloneable (all fields are `Arc`-wrapped) and is
-/// intended to be shared across request handlers.
-///
-/// # Thread Safety
-///
-/// All methods are safe to call concurrently. The internal cache uses
-/// `tokio::sync::RwLock` for async-compatible locking.
+/// The rotation actor is the sole writer after startup. Before startup the
+/// same operation gate serializes standalone use and transfer of ownership.
+/// A stopped actor never silently falls back to unmanaged rotation.
 #[derive(Clone)]
 pub struct KeyManager {
     storage: Arc<dyn KeyRotationStorage>,
     service_name: String,
     config: KeyRotationConfig,
+    lifetime: TokenLifetime,
     cache: Arc<RwLock<KeyCache>>,
+    pub(super) owner: Arc<Mutex<Option<ActorHandle>>>,
+}
+
+/// A dropped storage future may have committed its transaction. A synchronous
+/// token generator must not keep using the preceding snapshot in that case.
+struct SnapshotUpdate<'a> {
+    manager: &'a KeyManager,
+    published: bool,
+}
+
+impl Drop for SnapshotUpdate<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Err(error) = self.manager.clear_snapshot() {
+                tracing::error!(%error, "failed to invalidate signing key snapshot");
+            }
+        }
+    }
 }
 
 impl KeyManager {
-    /// Create a new `KeyManager` with an empty cache
+    /// Create a standalone manager with the default token lifetimes.
     ///
-    /// The cache starts empty and will be populated on the first call to
-    /// `get_signing_key`, `get_verification_key`, or `refresh_cache`.
+    /// Use [Self::from_auth_config] for service-specific lifetimes.
     pub fn new(
         storage: Arc<dyn KeyRotationStorage>,
         service_name: impl Into<String>,
         config: KeyRotationConfig,
     ) -> Self {
+        let defaults = AuthConfig::default();
         Self {
             storage,
             service_name: service_name.into(),
             config,
-            cache: Arc::new(RwLock::new(KeyCache::empty())),
+            lifetime: TokenLifetime(
+                defaults
+                    .tokens
+                    .access_token_lifetime_secs
+                    .max(defaults.refresh_tokens.lifetime_secs),
+            ),
+            cache: Arc::default(),
+            owner: Arc::default(),
         }
     }
 
-    /// Refresh the cache from storage
+    /// Construct a manager using the longest enabled token lifetime and grace.
     ///
-    /// Fetches the active key and all verification keys (Active + Draining)
-    /// from the storage backend, decodes their base64 key material, and
-    /// replaces the cache contents.
-    pub async fn refresh_cache(&self) -> Result<(), Error> {
-        let active_meta = self.storage.get_active_key(&self.service_name).await?;
-        let verification_metas = self
-            .storage
-            .get_verification_keys(&self.service_name)
-            .await?;
-
-        let active_cached = active_meta.as_ref().map(decode_key_metadata).transpose()?;
-
-        let mut verification_keys = HashMap::with_capacity(verification_metas.len());
-        for meta in &verification_metas {
-            let cached = decode_key_metadata(meta)?;
-            verification_keys.insert(cached.kid.clone(), cached);
+    /// # Errors
+    ///
+    /// Returns a configuration error for absent rotation settings, invalid
+    /// intervals, nonpositive token lifetimes, unsupported signing formats,
+    /// or unrepresentable deadlines.
+    pub fn from_auth_config(
+        storage: Arc<dyn KeyRotationStorage>,
+        service_name: impl Into<String>,
+        auth: &AuthConfig,
+    ) -> Result<Self, Error> {
+        let config = auth
+            .key_rotation
+            .clone()
+            .ok_or_else(|| figment::Error::from("missing auth.key_rotation configuration"))?;
+        if auth
+            .paseto
+            .as_ref()
+            .is_some_and(|paseto| paseto.version != "v4" || paseto.purpose != "local")
+        {
+            return Err(
+                figment::Error::from("automatic PASETO key rotation requires v4.local").into(),
+            );
         }
+        #[cfg(feature = "jwt")]
+        if auth
+            .jwt
+            .as_ref()
+            .is_some_and(|jwt| !jwt.algorithm.eq_ignore_ascii_case("HS256"))
+        {
+            // RFC 7518 section 3.2 requires longer keys for HS384 and HS512.
+            return Err(figment::Error::from(
+                "automatic rotation with a 32-byte JWT signing key requires HS256",
+            )
+            .into());
+        }
+        let manager = Self {
+            lifetime: TokenLifetime::from_auth(auth)?,
+            ..Self::new(storage, service_name, config)
+        };
+        manager.validate()?;
+        Ok(manager)
+    }
 
-        let mut cache = self.cache.write().await;
-        cache.active_key = active_cached;
-        cache.verification_keys = verification_keys;
-        cache.last_refresh = Instant::now();
-
+    fn validate(&self) -> Result<(), Error> {
+        if self.config.rotation_period_secs == 0 || self.config.check_interval_secs == 0 {
+            return Err(
+                figment::Error::from("key rotation and check intervals must be positive").into(),
+            );
+        }
+        if Instant::now()
+            .checked_add(Duration::from_secs(self.config.check_interval_secs))
+            .is_none()
+        {
+            return Err(figment::Error::from("key check interval is out of range").into());
+        }
+        self.drain_deadline(Utc::now())?;
         Ok(())
     }
 
-    /// Get the active signing key for token generation
-    ///
-    /// Returns the currently active key from cache. If the cache is stale
-    /// (older than `check_interval_secs`), it is refreshed from storage first.
-    ///
-    /// Returns `None` if no active key exists (e.g., before initial key
-    /// bootstrap).
-    pub async fn get_signing_key(&self) -> Result<Option<CachedKey>, Error> {
-        if self.is_cache_stale().await {
-            self.refresh_cache().await?;
-        }
-
-        let cache = self.cache.read().await;
-        Ok(cache.active_key.clone())
+    fn drain_deadline(&self, since: DateTime<Utc>) -> Result<DateTime<Utc>, Error> {
+        self.lifetime
+            .deadline(since, self.config.drain_grace_period_secs)
     }
 
-    /// Look up a specific key by kid for JWT validation
-    ///
-    /// First checks the local cache. On a cache miss, falls back to storage
-    /// directly to handle multi-instance deployments where another instance
-    /// may have rotated keys that this instance has not yet cached.
-    ///
-    /// Returns `None` if the key does not exist or has been retired.
-    pub async fn get_verification_key(&self, kid: &str) -> Result<Option<CachedKey>, Error> {
-        // Try cache first
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.verification_keys.get(kid) {
-                return Ok(Some(cached.clone()));
-            }
-        }
-
-        // Cache miss -- try storage directly (multi-instance cache miss)
-        let meta = self.storage.get_key_by_kid(kid).await?;
-        match meta {
-            Some(ref m) if m.status == KeyStatus::Active || m.status == KeyStatus::Draining => {
-                let cached = decode_key_metadata(m)?;
-                // Insert into cache for future lookups
-                let mut cache = self.cache.write().await;
-                cache
-                    .verification_keys
-                    .insert(cached.kid.clone(), cached.clone());
-                Ok(Some(cached))
-            }
-            _ => Ok(None),
-        }
+    /// Replace the cache from one consistent selection of verification keys.
+    pub async fn refresh_cache(&self) -> Result<(), Error> {
+        self.request(Maintenance::Refresh).await.map(|_| ())
     }
 
-    /// Get all keys valid for token verification (Active + Draining)
-    ///
-    /// Used by PASETO validators that must try each key in sequence because
-    /// PASETO v4.local tokens do not carry a `kid` header.
-    pub async fn get_all_verification_keys(&self) -> Result<Vec<CachedKey>, Error> {
-        if self.is_cache_stale().await {
-            self.refresh_cache().await?;
+    async fn ensure_fresh(&self) -> Result<(), Error> {
+        if self.is_cache_stale()? {
+            self.request(Maintenance::RefreshIfStale).await?;
         }
-
-        let cache = self.cache.read().await;
-        Ok(cache.verification_keys.values().cloned().collect())
+        Ok(())
     }
 
-    /// Rotate the signing key
+    fn read_cache(&self) -> Result<RwLockReadGuard<'_, KeyCache>, Error> {
+        self.cache
+            .read()
+            .map_err(|_| Error::Internal("key cache lock poisoned".into()))
+    }
+
+    fn write_cache(&self) -> Result<RwLockWriteGuard<'_, KeyCache>, Error> {
+        self.cache
+            .write()
+            .map_err(|_| Error::Internal("key cache lock poisoned".into()))
+    }
+
+    /// Read the last published signing key synchronously, without storage I/O.
     ///
-    /// Generates a new key, stores it as Active, transitions the old active
-    /// key to Draining with a computed `drain_expires_at`, and refreshes the
-    /// cache.
-    ///
-    /// # Key Generation
-    ///
-    /// - 32 cryptographically random bytes (suitable for PASETO v4.local)
-    /// - Base64-encoded for storage
-    /// - BLAKE3-hashed for integrity verification
-    /// - UUIDv7-backed signkey TypeID for time-sortable identification
-    pub async fn rotate(&self) -> Result<SigningKeyMetadata, Error> {
+    /// Actor startup publishes the first snapshot. Standalone users must first
+    /// call [Self::refresh_cache] or [Self::rotate].
+    pub fn cached_signing_key(&self) -> Result<Option<CachedKey>, Error> {
+        Ok(self.read_cache()?.active_key.clone())
+    }
+
+    /// Read a named, unexpired verification key without storage I/O.
+    pub fn cached_verification_key(&self, kid: &str) -> Result<Option<CachedKey>, Error> {
+        Ok(self
+            .read_cache()?
+            .verification_keys
+            .get(kid)
+            .filter(|entry| entry.valid_at(Utc::now()))
+            .map(|entry| entry.key.clone()))
+    }
+
+    /// Read all unexpired verification keys without storage I/O.
+    pub fn cached_verification_keys(&self) -> Result<Vec<CachedKey>, Error> {
+        let cache = self.read_cache()?;
         let now = Utc::now();
+        Ok(cache
+            .verification_keys
+            .values()
+            .filter(|entry| entry.valid_at(now))
+            .map(|entry| entry.key.clone())
+            .collect())
+    }
 
-        // Generate new key material: 32 random bytes for PasetoV4Local
+    /// Obtain the current signing key, loading an empty or stale snapshot first.
+    pub async fn get_signing_key(&self) -> Result<Option<CachedKey>, Error> {
+        self.ensure_fresh().await?;
+        self.cached_signing_key()
+    }
+
+    /// Look up a verification key for this service, respecting its drain
+    /// deadline even between scheduled retirement checks.
+    pub async fn get_verification_key(&self, kid: &str) -> Result<Option<CachedKey>, Error> {
+        self.ensure_fresh().await?;
+        if let Some(entry) = self.read_cache()?.verification_keys.get(kid) {
+            return Ok(entry.valid_at(Utc::now()).then(|| entry.key.clone()));
+        }
+
+        // A different instance may have rotated since this snapshot. A miss
+        // is read-only so it cannot reinsert an entry after local retirement.
+        let Some(meta) = self.storage.get_key_by_kid(kid).await? else {
+            return Ok(None);
+        };
+        if meta.kid != kid {
+            return Ok(None);
+        }
+        Ok(self
+            .verification_key(&meta)?
+            .filter(|entry| entry.valid_at(Utc::now()))
+            .map(|entry| entry.key))
+    }
+
+    /// Get all keys still valid for token verification.
+    pub async fn get_all_verification_keys(&self) -> Result<Vec<CachedKey>, Error> {
+        self.ensure_fresh().await?;
+        self.cached_verification_keys()
+    }
+
+    /// Force rotation, returning the newly installed active key.
+    pub async fn rotate(&self) -> Result<SigningKeyMetadata, Error> {
+        self.request(Maintenance::Force)
+            .await?
+            .rotated
+            .map(|(_, next)| next)
+            .ok_or_else(|| Error::Conflict("rotation did not produce a signing key".into()))
+    }
+
+    /// Retire draining keys whose verification window has expired.
+    pub async fn retire_expired(&self) -> Result<u64, Error> {
+        Ok(self.request(Maintenance::Retire).await?.retired)
+    }
+
+    /// The service owning this manager's keys.
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    /// The underlying storage adapter for standalone schema management.
+    ///
+    /// Use the manager for lifecycle changes to maintain cache consistency.
+    pub fn storage(&self) -> &Arc<dyn KeyRotationStorage> {
+        &self.storage
+    }
+
+    async fn request(&self, operation: Maintenance) -> Result<Outcome, Error> {
+        let owner = self.owner.lock().await;
+        if let Some(actor) = owner.clone() {
+            drop(owner);
+            return actor
+                .ask(operation)
+                .await
+                .map_err(|e| Error::Internal(format!("rotation actor unavailable: {e}")))?
+                .map_err(|error| {
+                    Arc::try_unwrap(error)
+                        .unwrap_or_else(|error| Error::Internal(error.to_string()))
+                });
+        }
+        self.apply(operation).await
+    }
+
+    fn is_cache_stale(&self) -> Result<bool, Error> {
+        Ok(self
+            .read_cache()?
+            .last_refresh
+            .is_none_or(|last| last.elapsed().as_secs() >= self.config.check_interval_secs))
+    }
+
+    fn verification_key(
+        &self,
+        meta: &SigningKeyMetadata,
+    ) -> Result<Option<VerificationKey>, Error> {
+        if meta.service_name != self.service_name {
+            return Ok(None);
+        }
+        let deadline = match meta.status {
+            KeyStatus::Active => None,
+            KeyStatus::Retired => return Ok(None),
+            KeyStatus::Draining => Some(self.existing_deadline(meta)?),
+        };
+        Ok(Some(VerificationKey {
+            key: decode_key_metadata(meta)?,
+            deadline,
+        }))
+    }
+
+    fn existing_deadline(&self, meta: &SigningKeyMetadata) -> Result<DateTime<Utc>, Error> {
+        if let Some(deadline) = meta.drain_expires_at {
+            return Ok(deadline);
+        }
+        let since = meta.draining_since.ok_or_else(|| {
+            Error::Internal(format!("missing drain start time for key {}", meta.kid))
+        })?;
+        self.drain_deadline(since)
+    }
+
+    async fn publish_snapshot(&self, require_active: bool) -> Result<(), Error> {
+        let keys = self
+            .storage
+            .get_verification_keys(&self.service_name)
+            .await?;
+        let mut snapshot = KeyCache::default();
+        for meta in keys {
+            let Some(entry) = self.verification_key(&meta)? else {
+                continue;
+            };
+            if meta.status == KeyStatus::Active
+                && snapshot.active_key.replace(entry.key.clone()).is_some()
+            {
+                return Err(Error::Conflict(format!(
+                    "multiple active signing keys for {}",
+                    self.service_name
+                )));
+            }
+            snapshot.verification_keys.insert(meta.kid, entry);
+        }
+        if require_active && snapshot.active_key.is_none() {
+            return Err(Error::Conflict("no active key after rotation check".into()));
+        }
+        snapshot.last_refresh = Some(Instant::now());
+        *self.write_cache()? = snapshot;
+        Ok(())
+    }
+
+    /// Drop the published keys after shutdown or a failed reload.
+    pub(super) fn clear_snapshot(&self) -> Result<(), Error> {
+        *self.write_cache()? = KeyCache::default();
+        Ok(())
+    }
+
+    /// Called under the standalone gate before publishing the actor.
+    pub(super) async fn initialize(&self, config: &KeyRotationConfig) -> Result<Outcome, Error> {
+        if &self.config != config {
+            return Err(
+                figment::Error::from("manager and actor key rotation settings differ").into(),
+            );
+        }
+        self.validate()?;
+        self.storage.initialize().await?;
+        // Previous releases set draining_since but omitted drain_expires_at.
+        for key in self
+            .storage
+            .get_verification_keys(&self.service_name)
+            .await?
+        {
+            if key.service_name == self.service_name
+                && key.status == KeyStatus::Draining
+                && key.drain_expires_at.is_none()
+            {
+                self.storage
+                    .set_missing_drain_deadline(&key.kid, self.existing_deadline(&key)?)
+                    .await?;
+            }
+        }
+        self.apply(Maintenance::Check).await
+    }
+
+    /// The actor serializes these operations on its mailbox. Standalone
+    /// managers call the same implementation while holding the owner gate.
+    pub(super) async fn apply(&self, operation: Maintenance) -> Result<Outcome, Error> {
+        let mut outcome = Outcome::default();
+        if operation == Maintenance::RefreshIfStale && !self.is_cache_stale()? {
+            return Ok(outcome);
+        }
+        let mut update = SnapshotUpdate {
+            manager: self,
+            published: false,
+        };
+        let now = Utc::now();
+        let check = matches!(operation, Maintenance::Check | Maintenance::Force);
+        if check || operation == Maintenance::Retire {
+            // A cancelled or failed write forces an asynchronous reload.
+            self.write_cache()?.last_refresh = None;
+            outcome.retired = self
+                .storage
+                .retire_expired_for(&self.service_name, now)
+                .await?;
+        }
+        if check {
+            outcome.rotated = self
+                .rotate_if_due(now, operation == Maintenance::Force)
+                .await?;
+        }
+        self.publish_snapshot(check).await?;
+        update.published = true;
+        Ok(outcome)
+    }
+
+    async fn rotate_if_due(
+        &self,
+        now: DateTime<Utc>,
+        force: bool,
+    ) -> Result<Option<(Option<String>, SigningKeyMetadata)>, Error> {
+        let active = self.storage.get_active_key(&self.service_name).await?;
+        if let Some(key) = &active {
+            if key.service_name != self.service_name || key.status != KeyStatus::Active {
+                return Err(Error::Conflict(
+                    "active key does not belong to this service".into(),
+                ));
+            }
+            // Do not replace an incompatible or malformed key before
+            // discovering that we cannot verify its draining tokens.
+            decode_key_metadata(key)?;
+            if !force
+                && key.activated_at.is_some_and(|at| {
+                    let age = now.signed_duration_since(at).num_seconds();
+                    age < 0 || (age as u64) < self.config.rotation_period_secs
+                })
+            {
+                return Ok(None);
+            }
+        }
+        let previous = active.map(|old| old.kid);
+        let next = self.make_key(now, previous.is_none()).await?;
+        let deadline = self.drain_deadline(now)?;
+        match self
+            .storage
+            .replace_active_key(previous.as_deref(), &next, deadline)
+            .await
+        {
+            Ok(()) => Ok(Some((previous, next))),
+            Err(error) if !force => {
+                // A sibling instance may have won the bootstrap or scheduled
+                // rollover. Adopt only a demonstrably different active key.
+                let winner = self.storage.get_active_key(&self.service_name).await?;
+                if winner.is_some_and(|key| Some(&key.kid) != previous.as_ref()) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn make_key(
+        &self,
+        now: DateTime<Utc>,
+        bootstrap: bool,
+    ) -> Result<SigningKeyMetadata, Error> {
         let mut key_bytes = [0u8; 32];
-        rand::fill(&mut key_bytes);
-
-        let key_material_b64 = BASE64.encode(key_bytes);
-        let key_hash = blake3::hash(&key_bytes).to_hex().to_string();
-        let kid = "signkey".create_type_id::<V7>().to_string();
-
-        let new_key = SigningKeyMetadata {
-            kid: kid.clone(),
+        if let (true, Some(path)) = (bootstrap, &self.config.bootstrap_key_path) {
+            let bytes = tokio::fs::read(path).await.map_err(|error| {
+                figment::Error::from(format!(
+                    "failed to read bootstrap key {}: {error}",
+                    path.display()
+                ))
+            })?;
+            key_bytes = bytes.try_into().map_err(|_| {
+                figment::Error::from("bootstrap key must contain exactly 32 raw bytes")
+            })?;
+        } else {
+            rand::fill(&mut key_bytes);
+        }
+        Ok(SigningKeyMetadata {
+            kid: "signkey".create_type_id::<V7>().to_string(),
             format: KeyFormat::PasetoV4Local,
-            key_material: key_material_b64,
+            key_material: BASE64.encode(key_bytes),
             status: KeyStatus::Active,
             created_at: now,
             activated_at: Some(now),
@@ -248,111 +577,10 @@ impl KeyManager {
             retired_at: None,
             drain_expires_at: None,
             service_name: self.service_name.clone(),
-            key_hash,
-        };
-
-        // Transition old active key to Draining (if one exists)
-        let old_active = self.storage.get_active_key(&self.service_name).await?;
-        if let Some(ref old) = old_active {
-            let drain_duration_secs =
-                self.config.rotation_period_secs + self.config.drain_grace_period_secs;
-            let drain_expires_at = now + chrono::Duration::seconds(drain_duration_secs as i64);
-
-            self.storage
-                .update_key_status(&old.kid, KeyStatus::Draining, now)
-                .await?;
-
-            // Store updated drain_expires_at -- we need to update the key
-            // after status change. The storage trait sets draining_since via
-            // update_key_status, but drain_expires_at must be set separately.
-            // For now, we create the new key with drain info on the old key
-            // handled by the storage update_key_status + a follow-up.
-            // Actually, the storage trait's update_key_status only sets
-            // the timestamp field. We need to handle drain_expires_at.
-            // The simplest approach: store a temporary metadata update.
-            // Since the storage trait doesn't expose a generic update method,
-            // we encode drain_expires_at in a second status-aware call.
-            //
-            // For Phase B, the drain_expires_at will be computed and logged
-            // but the actual enforcement happens in retire_expired via the
-            // storage's retire_expired_draining_keys which uses the DB's
-            // drain_expires_at column. We need the storage to set this.
-            //
-            // Looking at the storage trait, store_key takes the full metadata.
-            // So we create a patched version of the old key with updated fields
-            // and rely on the storage backend to have set draining_since.
-            // The drain_expires_at needs to be written. Since we cannot update
-            // arbitrary fields via the trait, we log this limitation.
-            tracing::info!(
-                kid = %old.kid,
-                drain_expires_at = %drain_expires_at,
-                "transitioned previous active key to draining"
-            );
-        }
-
-        // Store the new active key
-        self.storage.store_key(&new_key).await?;
-
-        // Refresh cache to pick up the new key
-        self.refresh_cache().await?;
-
-        tracing::info!(
-            kid = %kid,
-            service = %self.service_name,
-            "rotated signing key"
-        );
-
-        Ok(new_key)
-    }
-
-    /// Retire all draining keys whose drain window has expired
-    ///
-    /// Delegates to storage and refreshes cache afterward. Returns the number
-    /// of keys retired.
-    pub async fn retire_expired(&self) -> Result<u64, Error> {
-        let now = Utc::now();
-        let retired_count = self.storage.retire_expired_draining_keys(now).await?;
-
-        if retired_count > 0 {
-            self.refresh_cache().await?;
-            tracing::info!(
-                count = retired_count,
-                service = %self.service_name,
-                "retired expired draining keys"
-            );
-        }
-
-        Ok(retired_count)
-    }
-
-    /// Get the service name this manager is configured for
-    pub fn service_name(&self) -> &str {
-        &self.service_name
-    }
-
-    /// Get a reference to the underlying storage backend
-    ///
-    /// Useful for service builder initialization and direct storage operations
-    /// that bypass the cache (e.g., table creation via `initialize()`).
-    pub fn storage(&self) -> &Arc<dyn KeyRotationStorage> {
-        &self.storage
-    }
-
-    // -----------------------------------------------------------------------
-    // Private helpers
-    // -----------------------------------------------------------------------
-
-    /// Check whether the cache is stale (older than check_interval_secs)
-    async fn is_cache_stale(&self) -> bool {
-        let cache = self.cache.read().await;
-        let elapsed = cache.last_refresh.elapsed();
-        elapsed.as_secs() >= self.config.check_interval_secs
+            key_hash: blake3::hash(&key_bytes).to_hex().to_string(),
+        })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Helper functions
-// ---------------------------------------------------------------------------
 
 /// Decode a [`SigningKeyMetadata`] into a [`CachedKey`] with raw key material
 fn decode_key_metadata(meta: &SigningKeyMetadata) -> Result<CachedKey, Error> {
@@ -363,6 +591,12 @@ fn decode_key_metadata(meta: &SigningKeyMetadata) -> Result<CachedKey, Error> {
         ))
     })?;
 
+    if meta.format != KeyFormat::PasetoV4Local || key_material.len() != 32 {
+        return Err(Error::Internal(format!(
+            "key '{}' is incompatible with 32-byte symmetric rotation",
+            meta.kid
+        )));
+    }
     Ok(CachedKey {
         kid: meta.kid.clone(),
         format: meta.format,
@@ -377,6 +611,7 @@ mod tests {
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::RwLock;
 
     // -----------------------------------------------------------------------
     // Mock storage for testing
@@ -386,6 +621,7 @@ mod tests {
     struct MockStorage {
         keys: RwLock<Vec<SigningKeyMetadata>>,
         retire_call_count: AtomicU64,
+        replacement_barrier: Option<tokio::sync::Barrier>,
     }
 
     impl MockStorage {
@@ -393,6 +629,7 @@ mod tests {
             Self {
                 keys: RwLock::new(Vec::new()),
                 retire_call_count: AtomicU64::new(0),
+                replacement_barrier: None,
             }
         }
 
@@ -400,6 +637,7 @@ mod tests {
             Self {
                 keys: RwLock::new(keys),
                 retire_call_count: AtomicU64::new(0),
+                replacement_barrier: None,
             }
         }
     }
@@ -415,6 +653,31 @@ mod tests {
                 )));
             }
             keys.push(key.clone());
+            Ok(())
+        }
+
+        async fn replace_active_key(
+            &self,
+            previous: Option<&str>,
+            next: &SigningKeyMetadata,
+            deadline: DateTime<Utc>,
+        ) -> Result<(), Error> {
+            if let Some(barrier) = &self.replacement_barrier {
+                barrier.wait().await;
+            }
+            let mut keys = self.keys.write().await;
+            let active = keys
+                .iter_mut()
+                .find(|k| k.service_name == next.service_name && k.status == KeyStatus::Active);
+            if active.as_ref().map(|k| k.kid.as_str()) != previous {
+                return Err(Error::Conflict("active key changed".into()));
+            }
+            if let Some(old) = active {
+                old.status = KeyStatus::Draining;
+                old.draining_since = Some(next.created_at);
+                old.drain_expires_at = Some(deadline);
+            }
+            keys.push(next.clone());
             Ok(())
         }
 
@@ -611,7 +874,7 @@ mod tests {
 
         mgr.refresh_cache().await.expect("refresh should succeed");
 
-        let cache = mgr.cache.read().await;
+        let cache = mgr.read_cache().unwrap();
         assert!(cache.active_key.is_none());
         assert!(cache.verification_keys.is_empty());
     }
@@ -624,7 +887,7 @@ mod tests {
 
         mgr.refresh_cache().await.expect("refresh should succeed");
 
-        let cache = mgr.cache.read().await;
+        let cache = mgr.read_cache().unwrap();
         assert!(cache.active_key.is_some());
         assert_eq!(cache.active_key.as_ref().unwrap().kid, "kid-active");
         assert_eq!(cache.verification_keys.len(), 1);
@@ -641,7 +904,7 @@ mod tests {
 
         mgr.refresh_cache().await.expect("refresh should succeed");
 
-        let cache = mgr.cache.read().await;
+        let cache = mgr.read_cache().unwrap();
         assert!(cache.active_key.is_some());
         assert_eq!(cache.verification_keys.len(), 2);
         assert!(cache.verification_keys.contains_key("kid-active"));
@@ -708,7 +971,7 @@ mod tests {
         assert_eq!(result.unwrap().kid, "kid-miss");
 
         // Verify it was inserted into cache
-        let cache = mgr.cache.read().await;
+        let cache = mgr.read_cache().unwrap();
         assert!(cache.verification_keys.contains_key("kid-miss"));
     }
 
@@ -795,7 +1058,11 @@ mod tests {
             .unwrap()
             .expect("old key should exist");
         assert_eq!(old_key.status, KeyStatus::Draining);
-        assert!(old_key.draining_since.is_some());
+        assert_eq!(old_key.draining_since, Some(new_key.created_at));
+        assert_eq!(
+            old_key.drain_expires_at,
+            Some(new_key.created_at + TimeDelta::seconds(604_800 + 300))
+        );
     }
 
     #[tokio::test]
@@ -808,7 +1075,7 @@ mod tests {
         let new_key = mgr.rotate().await.unwrap();
 
         // Cache should now have the new key
-        let cache = mgr.cache.read().await;
+        let cache = mgr.read_cache().unwrap();
         assert!(cache.active_key.is_some());
         assert_eq!(cache.active_key.as_ref().unwrap().kid, new_key.kid);
     }
@@ -843,14 +1110,14 @@ mod tests {
 
         // Pre-populate cache
         mgr.refresh_cache().await.unwrap();
-        assert_eq!(mgr.cache.read().await.verification_keys.len(), 1);
+        assert_eq!(mgr.read_cache().unwrap().verification_keys.len(), 1);
 
         // Retire expired
         let count = mgr.retire_expired().await.unwrap();
         assert_eq!(count, 1);
 
         // Cache should be refreshed and the retired key should be gone
-        let cache = mgr.cache.read().await;
+        let cache = mgr.read_cache().unwrap();
         assert!(cache.verification_keys.is_empty());
     }
 
@@ -880,10 +1147,206 @@ mod tests {
         mgr_a.refresh_cache().await.unwrap();
         mgr_b.refresh_cache().await.unwrap();
 
-        let key_a_cached = mgr_a.cache.read().await;
-        let key_b_cached = mgr_b.cache.read().await;
+        assert!(mgr_a.get_verification_key("kid-b").await.unwrap().is_none());
+        assert!(mgr_b.get_verification_key("kid-a").await.unwrap().is_none());
+        let key_a_cached = mgr_a.read_cache().unwrap();
+        let key_b_cached = mgr_b.read_cache().unwrap();
 
         assert_eq!(key_a_cached.active_key.as_ref().unwrap().kid, "kid-a");
         assert_eq!(key_b_cached.active_key.as_ref().unwrap().kid, "kid-b");
+    }
+
+    #[tokio::test]
+    async fn fresh_manager_loads_active_key_on_first_read() {
+        let storage = Arc::new(MockStorage::with_keys(vec![sample_metadata(
+            "current",
+            KeyStatus::Active,
+            "svc",
+        )]));
+        let manager = KeyManager::new(storage, "svc", test_config());
+        assert_eq!(
+            manager.get_signing_key().await.unwrap().unwrap().kid,
+            "current"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_entries_are_unavailable_before_the_next_retirement_tick() {
+        let mut old = sample_metadata("old", KeyStatus::Draining, "svc");
+        old.drain_expires_at = Some(Utc::now() - TimeDelta::seconds(1));
+        let storage = Arc::new(MockStorage::with_keys(vec![old]));
+        let manager = KeyManager::new(storage, "svc", test_config());
+        manager.refresh_cache().await.unwrap();
+        assert!(manager.cached_verification_key("old").unwrap().is_none());
+        assert!(manager.cached_verification_keys().unwrap().is_empty());
+        assert!(manager.get_verification_key("old").await.unwrap().is_none());
+        assert!(manager
+            .get_all_verification_keys()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_active_keys_cannot_publish_ambiguous_snapshot() {
+        let storage = Arc::new(MockStorage::with_keys(vec![
+            sample_metadata("one", KeyStatus::Active, "svc"),
+            sample_metadata("two", KeyStatus::Active, "svc"),
+        ]));
+        let manager = KeyManager::new(storage, "svc", test_config());
+        assert!(matches!(
+            manager.get_signing_key().await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn standalone_writers_share_one_serialization_gate() {
+        let storage = Arc::new(MockStorage::new());
+        let manager = KeyManager::new(storage.clone(), "svc", test_config());
+        let operations = (0..12).map(|_| {
+            let manager = manager.clone();
+            async move {
+                manager.rotate().await.unwrap();
+                manager.refresh_cache().await.unwrap();
+            }
+        });
+        futures::future::join_all(operations).await;
+        let active = storage.get_active_key("svc").await.unwrap().unwrap();
+        assert_eq!(
+            manager.get_signing_key().await.unwrap().unwrap().kid,
+            active.kid
+        );
+        let keys = manager.get_all_verification_keys().await.unwrap();
+        assert_eq!(keys.len(), 12);
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.status == KeyStatus::Active)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn competing_bootstrap_instances_adopt_the_same_winner() {
+        let storage = Arc::new(MockStorage {
+            replacement_barrier: Some(tokio::sync::Barrier::new(2)),
+            ..MockStorage::new()
+        });
+        let config = test_config();
+        let left = KeyManager::new(storage.clone(), "svc", config.clone());
+        let right = KeyManager::new(storage.clone(), "svc", config.clone());
+        let (a, b) = tokio::join!(left.initialize(&config), right.initialize(&config));
+        assert_ne!(a.unwrap().rotated.is_some(), b.unwrap().rotated.is_some());
+        let winner = storage.get_active_key("svc").await.unwrap().unwrap();
+        for manager in [left, right] {
+            assert_eq!(
+                manager.cached_signing_key().unwrap().unwrap().kid,
+                winner.kid
+            );
+            assert_eq!(manager.cached_verification_keys().unwrap().len(), 1);
+            assert!(manager
+                .cached_verification_key(&winner.kid)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_rotation_invalidates_snapshot_until_reloaded() {
+        let storage = Arc::new(MockStorage {
+            replacement_barrier: Some(tokio::sync::Barrier::new(2)),
+            ..MockStorage::with_keys(vec![sample_metadata("old", KeyStatus::Active, "svc")])
+        });
+        let manager = KeyManager::new(storage, "svc", test_config());
+        manager.refresh_cache().await.unwrap();
+        assert!(manager.cached_signing_key().unwrap().is_some());
+        // The first poll reaches the blocked replacement, then the other
+        // branch drops the in-flight future without relying on wall time.
+        tokio::select! {
+            biased;
+            _ = manager.rotate() => panic!("the storage transaction must be pending"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(manager.cached_signing_key().unwrap().is_none());
+        assert_eq!(manager.get_signing_key().await.unwrap().unwrap().kid, "old");
+    }
+
+    #[tokio::test]
+    async fn malformed_or_incompatible_active_keys_are_never_replaced() {
+        let mut short = sample_metadata("short", KeyStatus::Active, "svc");
+        short.key_material = BASE64.encode([0u8; 31]);
+        let mut public = sample_metadata("public", KeyStatus::Active, "svc");
+        public.format = KeyFormat::PasetoV4Public;
+        for invalid in [short, public] {
+            let storage = Arc::new(MockStorage::with_keys(vec![invalid.clone()]));
+            let manager = KeyManager::new(storage.clone(), "svc", test_config());
+            assert!(manager.rotate().await.is_err());
+            assert_eq!(
+                storage.get_active_key("svc").await.unwrap().unwrap().kid,
+                invalid.kid
+            );
+            assert!(manager.cached_signing_key().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_asymmetric_paseto_generation_for_symmetric_rotation() {
+        let auth = AuthConfig {
+            key_rotation: Some(test_config()),
+            paseto: Some(crate::auth::PasetoGenerationConfig {
+                version: "v4".into(),
+                purpose: "public".into(),
+                key_path: "unused".into(),
+                issuer: None,
+                audience: None,
+            }),
+            ..Default::default()
+        };
+        assert!(KeyManager::from_auth_config(Arc::new(MockStorage::new()), "svc", &auth).is_err());
+    }
+
+    #[cfg(feature = "jwt")]
+    #[test]
+    fn only_hs256_uses_the_available_jwt_rotation_key_size() {
+        for algorithm in ["hs256", "HS384", "HS512", "RS256", "ES256"] {
+            let auth = AuthConfig {
+                key_rotation: Some(test_config()),
+                jwt: Some(crate::auth::config::JwtGenerationConfig {
+                    private_key_path: "unused".into(),
+                    algorithm: algorithm.into(),
+                    issuer: None,
+                    audience: None,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                KeyManager::from_auth_config(Arc::new(MockStorage::new()), "svc", &auth).is_ok(),
+                algorithm == "hs256"
+            );
+        }
+    }
+
+    #[test]
+    fn lifetimes_obey_enabled_token_types_and_checked_arithmetic() {
+        let mut auth = AuthConfig::default();
+        auth.tokens.access_token_lifetime_secs = 7200;
+        auth.refresh_tokens.lifetime_secs = 300;
+        let at = Utc::now();
+        let deadline = |cfg: &AuthConfig| {
+            TokenLifetime::from_auth(cfg)
+                .unwrap()
+                .deadline(at, 15)
+                .unwrap()
+        };
+        assert_eq!(deadline(&auth), at + TimeDelta::seconds(7215));
+        auth.refresh_tokens.lifetime_secs = 9000;
+        assert_eq!(deadline(&auth), at + TimeDelta::seconds(9015));
+        auth.refresh_tokens.enabled = false;
+        assert_eq!(deadline(&auth), at + TimeDelta::seconds(7215));
+        auth.tokens.access_token_lifetime_secs = -1;
+        assert!(TokenLifetime::from_auth(&auth).is_err());
+        assert!(TokenLifetime(10).deadline(at, u64::MAX).is_err());
+        assert!(TokenLifetime(i64::MAX).deadline(at, 1).is_err());
     }
 }

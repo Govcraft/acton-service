@@ -116,6 +116,9 @@ class SelectionTests(unittest.TestCase):
             "acton-service-postgres/Cargo.toml",
             "deny.toml",
             ".cargo/audit.toml",
+            ".github/workflows/security-audit.yml",
+            "scripts/ci/advisories.py",
+            "rust-toolchain.toml",
         ):
             with self.subTest(path=path):
                 plan = select([path])

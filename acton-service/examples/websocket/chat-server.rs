@@ -4,7 +4,7 @@
 //! - WebSocket upgrades from HTTP
 //! - Room-based chat functionality
 //! - Broadcasting messages to room members
-//! - Connection management with the Broadcaster
+//! - Typed actor requests and bounded per-connection delivery
 //!
 //! ## Running
 //!
@@ -29,10 +29,9 @@
 //! ```
 
 use acton_service::prelude::*;
-use acton_service::websocket::{Broadcaster, ConnectionId, Message, WebSocket, WebSocketUpgrade};
-use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashSet;
+use tokio::sync::mpsc;
 
 /// Chat message types that clients can send
 #[derive(Debug, Deserialize)]
@@ -66,161 +65,103 @@ enum OutgoingMessage {
     System { message: String },
 }
 
-/// HTTP handler for WebSocket upgrade
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    Extension(broadcaster): Extension<Arc<Broadcaster>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, broadcaster))
+impl OutgoingMessage {
+    fn encode(&self) -> serde_json::Result<WsMessage> {
+        serde_json::to_string(self).map(|s| WsMessage::Text(s.into()))
+    }
 }
 
-/// Handle an individual WebSocket connection
-async fn handle_socket(socket: WebSocket, broadcaster: Arc<Broadcaster>) {
-    let (mut sender, mut receiver) = socket.split();
-    let connection_id = ConnectionId::new();
-
-    // Create a channel for sending messages to this connection
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(32);
-
-    // Register this connection with the broadcaster
-    broadcaster
-        .register(connection_id.clone(), tx.clone())
-        .await;
-
-    tracing::info!(connection_id = %connection_id, "New WebSocket connection");
-
-    // Send welcome message
-    let welcome = OutgoingMessage::System {
-        message: format!("Welcome! Your connection ID is {}", connection_id),
+async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    let Some(rooms) = state.room_manager().cloned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let _ = sender
-        .send(Message::Text(
-            serde_json::to_string(&welcome).unwrap().into(),
-        ))
-        .await;
+    ws.on_upgrade(move |socket| handle_socket(socket, rooms))
+        .into_response()
+}
 
-    // Spawn a task to forward messages from the channel to the WebSocket
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if sender.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Process incoming messages
-    let broadcaster_clone = broadcaster.clone();
-    let conn_id_str = connection_id.to_string();
-
-    while let Some(result) = receiver.next().await {
-        match result {
-            Ok(Message::Text(text)) => match serde_json::from_str::<IncomingMessage>(&text) {
-                Ok(msg) => {
-                    handle_incoming_message(
-                        msg,
-                        &connection_id,
-                        &conn_id_str,
-                        &tx,
-                        &broadcaster_clone,
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    let error = OutgoingMessage::Error {
-                        message: format!("Invalid message format: {}", e),
-                    };
-                    let _ = tx
-                        .send(Message::Text(serde_json::to_string(&error).unwrap().into()))
-                        .await;
-                }
-            },
-            Ok(Message::Ping(data)) => {
-                let _ = tx.send(Message::Pong(data)).await;
-            }
-            Ok(Message::Close(_)) => {
-                break;
-            }
-            Err(e) => {
-                tracing::warn!(connection_id = %connection_id, error = %e, "WebSocket error");
-                break;
-            }
-            _ => {}
-        }
+async fn handle_socket(mut socket: WebSocket, rooms: ActorHandle) {
+    let id = ConnectionId::new();
+    let (tx, mut rx) = mpsc::channel(32);
+    let member = RoomMember::new(id.clone(), tx);
+    let mut joined = HashSet::new();
+    let welcome = OutgoingMessage::System {
+        message: format!("Welcome! Your connection ID is {id}"),
+    };
+    let Ok(welcome) = welcome.encode() else {
+        return;
+    };
+    if socket.send(welcome).await.is_err() {
+        return;
     }
 
-    // Cleanup
-    broadcaster.unregister(&connection_id).await;
-    send_task.abort();
-
-    tracing::info!(connection_id = %connection_id, "WebSocket connection closed");
+    // One connection owns both streams. If it falls behind, the room
+    // manager can still deliver to other members and process disconnects.
+    loop {
+        let outbound = tokio::select! {
+            Some(message) = rx.recv() => message,
+            frame = socket.recv() => match frame {
+                Some(Ok(WsMessage::Text(text))) => {
+                    let result = handle_message(&text, &rooms, &member, &mut joined).await;
+                    let reply = match result {
+                        Ok(Some(message)) => message,
+                        Ok(None) => continue,
+                        Err(error) => OutgoingMessage::Error { message: error.to_string() },
+                    };
+                    let Ok(message) = reply.encode() else { break };
+                    message
+                }
+                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => continue,
+            }
+        };
+        if socket.send(outbound).await.is_err() {
+            break;
+        }
+    }
+    rooms.send(ConnectionDisconnected::new(id)).await;
 }
 
-/// Handle an incoming chat message
-async fn handle_incoming_message(
-    msg: IncomingMessage,
-    connection_id: &ConnectionId,
-    conn_id_str: &str,
-    tx: &tokio::sync::mpsc::Sender<Message>,
-    broadcaster: &Broadcaster,
-) {
-    match msg {
+async fn handle_message(
+    text: &str,
+    rooms: &ActorHandle,
+    member: &RoomMember,
+    joined: &mut HashSet<String>,
+) -> anyhow::Result<Option<OutgoingMessage>> {
+    let id = &member.connection_id;
+    match serde_json::from_str::<IncomingMessage>(text)? {
         IncomingMessage::Join { room } => {
-            tracing::info!(connection_id = %connection_id, room = %room, "User joining room");
-
-            let response = OutgoingMessage::Joined { room: room.clone() };
-            let _ = tx
-                .send(Message::Text(
-                    serde_json::to_string(&response).unwrap().into(),
-                ))
-                .await;
-
-            // Notify others in the room (in a full implementation, you'd track room membership)
-            let notification = OutgoingMessage::System {
-                message: format!("User {} joined the room", conn_id_str),
-            };
-            let _ = broadcaster
-                .broadcast_except(
-                    std::slice::from_ref(connection_id),
-                    Message::Text(serde_json::to_string(&notification).unwrap().into()),
-                )
-                .await;
+            rooms
+                .ask(JoinRoomRequest::new(room.clone(), member.clone()))
+                .await?
+                .map_err(|e| anyhow::anyhow!("Room join refused: {e:?}"))?;
+            joined.insert(room.clone());
+            Ok(Some(OutgoingMessage::Joined { room }))
         }
         IncomingMessage::Leave { room } => {
-            tracing::info!(connection_id = %connection_id, room = %room, "User leaving room");
-
-            let response = OutgoingMessage::Left { room };
-            let _ = tx
-                .send(Message::Text(
-                    serde_json::to_string(&response).unwrap().into(),
-                ))
-                .await;
+            let removed = rooms
+                .ask(LeaveRoomRequest::new(room.clone(), id.clone()))
+                .await?;
+            joined.remove(&room);
+            anyhow::ensure!(removed, "You are not in this room");
+            Ok(Some(OutgoingMessage::Left { room }))
         }
         IncomingMessage::Message { room, content } => {
-            tracing::debug!(
-                connection_id = %connection_id,
-                room = %room,
-                "Broadcasting message"
+            anyhow::ensure!(
+                joined.contains(&room),
+                "Join this room before sending messages"
             );
-
-            // Broadcast to all connections (in a full implementation, filter by room)
-            let broadcast_msg = OutgoingMessage::Message {
-                room,
+            let message = OutgoingMessage::Message {
+                room: room.clone(),
                 content,
-                from: conn_id_str.to_string(),
-            };
-            let _ = broadcaster
-                .broadcast_except(
-                    std::slice::from_ref(connection_id),
-                    Message::Text(serde_json::to_string(&broadcast_msg).unwrap().into()),
-                )
-                .await;
-
-            // Echo back to sender as confirmation
-            let _ = tx
-                .send(Message::Text(
-                    serde_json::to_string(&broadcast_msg).unwrap().into(),
-                ))
-                .await;
+                from: id.to_string(),
+            }
+            .encode()?;
+            let delivery = rooms.ask(BroadcastToRoom::new(room, message)).await?;
+            if delivery.full > 0 {
+                tracing::debug!(skipped = delivery.full, "Slow WebSocket recipients");
+            }
+            // The sender is a room member and receives the same single copy.
+            Ok(None)
         }
     }
 }
@@ -232,24 +173,19 @@ async fn main() -> anyhow::Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
 
-    // Create the broadcaster as shared state
-    let broadcaster = Arc::new(Broadcaster::new());
-
-    // Build routes with WebSocket endpoint
-    // Note: We add the broadcaster as an Extension layer
     let routes = VersionedApiBuilder::new()
         .with_base_path("/api")
         .add_version(ApiVersion::V1, |router| {
-            router
-                .route("/ws", get(ws_handler))
-                .layer(Extension(broadcaster.clone()))
+            router.route("/ws", get(ws_handler))
         })
         .build_routes();
 
     // Build and configure the service
     let mut config = Config::<()>::default();
     config.service.name = "chat-server".to_string();
+    config.service.bind = [127, 0, 0, 1].into();
     config.service.port = 8080;
+    config.websocket = Some(WebSocketConfig::default());
 
     tracing::info!("Starting chat server on http://localhost:8080");
     tracing::info!("Connect via WebSocket at ws://localhost:8080/api/v1/ws");
@@ -258,7 +194,7 @@ async fn main() -> anyhow::Result<()> {
     ServiceBuilder::new()
         .with_config(config)
         .with_routes(routes)
-        .build()
+        .try_build()?
         .serve()
         .await?;
 

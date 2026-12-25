@@ -313,40 +313,12 @@ mod tests {
     use crate::audit::config::{AuditConfig, SyslogConfig};
     use crate::audit::storage::AuditStorage;
 
-    /// AuditStorage that records every appended event for assertions.
-    ///
-    /// Publishes its append count so tests can wait for persistence to happen.
-    /// Events travel agent -> writer task -> storage, and the writer task sits
-    /// downstream of the agent's mailbox, so no `ask` on the agent proves an
-    /// event landed here. Storage is the only thing that knows.
+    #[derive(Default)]
     struct CapturingAuditStorage {
         events: Mutex<Vec<AuditEvent>>,
-        appended: tokio::sync::watch::Sender<usize>,
-    }
-
-    impl Default for CapturingAuditStorage {
-        fn default() -> Self {
-            Self {
-                events: Mutex::new(Vec::new()),
-                appended: tokio::sync::watch::Sender::new(0),
-            }
-        }
     }
 
     impl CapturingAuditStorage {
-        /// Resolves once an event of `kind` has been persisted.
-        async fn wait_for_kind(&self, kind: &AuditEventKind) -> AuditEvent {
-            let mut rx = self.appended.subscribe();
-            loop {
-                if let Some(event) = self.find(kind) {
-                    return event;
-                }
-                rx.changed()
-                    .await
-                    .expect("sender is owned by this storage and outlives the wait");
-            }
-        }
-
         fn find(&self, kind: &AuditEventKind) -> Option<AuditEvent> {
             self.events
                 .lock()
@@ -360,12 +332,7 @@ mod tests {
     #[async_trait]
     impl AuditStorage for CapturingAuditStorage {
         async fn append(&self, event: &AuditEvent) -> Result<(), Error> {
-            let appended = {
-                let mut events = self.events.lock().expect("events lock");
-                events.push(event.clone());
-                events.len()
-            };
-            self.appended.send_replace(appended);
+            self.events.lock().expect("events lock").push(event.clone());
             Ok(())
         }
 
@@ -400,63 +367,17 @@ mod tests {
             },
             ..AuditConfig::default()
         };
-        let handle = AuditAgent::spawn(
+        let logger = AuditAgent::spawn_logger(
             &mut runtime,
-            config.clone(),
-            Some(storage.clone() as Arc<dyn AuditStorage>),
+            config,
+            Some(storage.clone()),
             "test-svc".to_string(),
         )
         .await
         .expect("spawn audit agent");
-        let logger = AuditLogger::new(handle, "test-svc".to_string(), config);
 
-        // No chain-readiness probe needed: the agent buffers events emitted
-        // before `ChainLoaded` and drains them in order once the chain exists.
+        // The mailbox buffers events while the agent loads the persisted chain.
         (runtime, storage, logger)
-    }
-
-    /// Fire-and-forget emission: wait until the expected kind is persisted.
-    async fn wait_for_event(
-        storage: &CapturingAuditStorage,
-        kind: &AuditEventKind,
-    ) -> Option<AuditEvent> {
-        Some(storage.wait_for_kind(kind).await)
-    }
-
-    /// Prove that nothing was emitted, without guessing how long to wait.
-    ///
-    /// A sleep can only ever say "nothing had arrived yet". Emitting a sentinel
-    /// through the same logger and waiting for *it* is conclusive: the agent's
-    /// mailbox and the writer channel are both FIFO, so anything the decorator
-    /// emitted before the sentinel is already persisted by the time it lands.
-    async fn assert_nothing_emitted_before_sentinel(
-        storage: &CapturingAuditStorage,
-        logger: &AuditLogger,
-    ) {
-        let sentinel = AuditEventKind::Custom("sentinel".to_string());
-        logger
-            .log(AuditEvent::new(
-                sentinel.clone(),
-                crate::audit::event::AuditSeverity::Informational,
-                "test-svc".to_string(),
-            ))
-            .await;
-
-        storage.wait_for_kind(&sentinel).await;
-
-        let others: Vec<AuditEventKind> = storage
-            .events
-            .lock()
-            .expect("events lock")
-            .iter()
-            .map(|e| e.kind.clone())
-            .filter(|k| k != &sentinel)
-            .collect();
-
-        assert!(
-            others.is_empty(),
-            "expected no audit events besides the sentinel, got {others:?}"
-        );
     }
 
     #[derive(Default)]
@@ -615,8 +536,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rotate_emits_auth_token_refresh_with_stored_metadata() {
-        let (_runtime, storage, logger) = capturing_logger().await;
-        let wrapped = AuditedRefreshStorage::new(NoopRefreshStorage, logger);
+        let (mut runtime, storage, logger) = capturing_logger().await;
+        let wrapped = AuditedRefreshStorage::new(NoopRefreshStorage, logger.clone());
 
         let metadata = RefreshTokenMetadata {
             ip_address: Some("203.0.113.5".to_string()),
@@ -635,8 +556,10 @@ mod tests {
             .await
             .expect("rotate");
 
-        let event = wait_for_event(&storage, &AuditEventKind::AuthTokenRefresh)
-            .await
+        logger.flush().await.expect("flush audit events");
+        runtime.shutdown_all().await.unwrap();
+        let event = storage
+            .find(&AuditEventKind::AuthTokenRefresh)
             .expect("AuthTokenRefresh emitted");
         assert_eq!(event.source.subject.as_deref(), Some("user_9"));
         assert_eq!(event.source.ip.as_deref(), Some("203.0.113.5"));
@@ -648,7 +571,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_rotate_emits_nothing() {
-        let (_runtime, storage, logger) = capturing_logger().await;
+        let (mut runtime, storage, logger) = capturing_logger().await;
         let wrapped = AuditedRefreshStorage::new(FailingRefreshStorage, logger.clone());
 
         let result = wrapped
@@ -664,17 +587,20 @@ mod tests {
         assert!(result.is_err(), "inner failure must propagate");
 
         // A failed rotation must not be audited as a refresh.
-        assert_nothing_emitted_before_sentinel(&storage, &logger).await;
+        logger.flush().await.expect("flush audit events");
+        runtime.shutdown_all().await.unwrap();
+        assert!(storage.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn api_key_create_and_revoke_emit_without_key_material() {
-        let (_runtime, storage, logger) = capturing_logger().await;
-        let wrapped = AuditedApiKeyStorage::new(NoopApiKeyStorage, logger);
+        let (mut runtime, storage, logger) = capturing_logger().await;
+        let wrapped = AuditedApiKeyStorage::new(NoopApiKeyStorage, logger.clone());
 
         wrapped.create(&test_api_key()).await.expect("create");
-        let created = wait_for_event(&storage, &AuditEventKind::AuthApiKeyCreated)
-            .await
+        logger.flush().await.expect("flush audit events");
+        let created = storage
+            .find(&AuditEventKind::AuthApiKeyCreated)
             .expect("AuthApiKeyCreated emitted");
         let metadata = created.metadata.expect("metadata attached");
         assert_eq!(metadata["key_id"], "key_123");
@@ -685,8 +611,10 @@ mod tests {
         assert_eq!(created.source.subject.as_deref(), Some("user_9"));
 
         wrapped.revoke("key_123").await.expect("revoke");
-        let revoked = wait_for_event(&storage, &AuditEventKind::AuthApiKeyRevoked)
-            .await
+        logger.flush().await.expect("flush audit events");
+        runtime.shutdown_all().await.unwrap();
+        let revoked = storage
+            .find(&AuditEventKind::AuthApiKeyRevoked)
             .expect("AuthApiKeyRevoked emitted");
         assert_eq!(revoked.metadata.expect("metadata")["key_id"], "key_123");
     }
@@ -723,14 +651,16 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn failed_code_exchange_emits_oauth_callback_warning() {
-            let (_runtime, storage, logger) = capturing_logger().await;
-            let wrapped = AuditedOAuthProvider::new(FailingProvider, logger);
+            let (mut runtime, storage, logger) = capturing_logger().await;
+            let wrapped = AuditedOAuthProvider::new(FailingProvider, logger.clone());
 
             let result = wrapped.exchange_code("bad-code").await;
             assert!(result.is_err(), "inner failure must propagate");
 
-            let event = wait_for_event(&storage, &AuditEventKind::AuthOAuthCallback)
-                .await
+            logger.flush().await.expect("flush audit events");
+            runtime.shutdown_all().await.unwrap();
+            let event = storage
+                .find(&AuditEventKind::AuthOAuthCallback)
                 .expect("AuthOAuthCallback emitted on failure");
             assert_eq!(event.severity, AuditSeverity::Warning);
             let metadata = event.metadata.expect("metadata attached");

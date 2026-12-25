@@ -1170,11 +1170,10 @@ pub fn build_client_verifier(
     roots: RootCertStore,
     optional: bool,
 ) -> Result<Arc<dyn ClientCertVerifier>> {
-    // The crypto provider must be installed before the verifier builder runs,
-    // for the same reason as `ServerConfig::builder()` below.
-    crate::crypto::ensure_default_crypto_provider();
-
-    let mut builder = WebPkiClientVerifier::builder(Arc::new(roots));
+    let mut builder = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        crate::crypto::tls_provider()?,
+    );
     if optional {
         builder = builder.allow_unauthenticated();
     }
@@ -1229,15 +1228,10 @@ pub fn load_server_config(tls_config: &TlsConfig) -> Result<Arc<ServerConfig>> {
         ))
     })?;
 
-    // Install the chosen rustls crypto provider before any builder call.
-    // Without this, `ServerConfig::builder()` panics when multiple providers
-    // are compiled into the binary (common via transitive deps).
-    crate::crypto::ensure_default_crypto_provider();
-
     // Select the client-authentication posture. A configured client CA bundle
     // switches the listener into mutual-TLS mode; its absence preserves the
     // prior server-only behaviour.
-    let builder = ServerConfig::builder();
+    let builder = crate::crypto::server_config_builder()?;
     let config = match tls_config.client_ca_path {
         Some(ref ca_path) => {
             let roots = load_client_ca_roots(ca_path)?;
@@ -2597,7 +2591,8 @@ mod tests {
         let provider = tokio_rustls::rustls::crypto::CryptoProvider::get_default()
             .expect("a crypto provider is installed")
             .clone();
-        let client_config = tokio_rustls::rustls::ClientConfig::builder()
+        let client_config = crate::crypto::client_config_builder()
+            .expect("client TLS versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
             .with_no_client_auth();
